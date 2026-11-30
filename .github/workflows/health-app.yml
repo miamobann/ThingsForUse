@@ -1,0 +1,68 @@
+name: 러닝·식단 앱 빌드
+
+on:
+  push:
+    paths:
+      - "health-app/**"
+      - ".github/workflows/health-app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: health-app
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # ubuntu 러너에는 안드로이드 SDK가 이미 깔려 있다 (ANDROID_HOME)
+      - uses: gradle/actions/setup-gradle@v4
+
+      # 서명 키: 시크릿 HEALTH_KEYSTORE_B64(키 파일 base64)가 있으면 그걸 쓰고, 없으면 임시 키를 만든다
+      - name: 서명 키 준비
+        env:
+          KEYSTORE_B64: ${{ secrets.HEALTH_KEYSTORE_B64 }}
+          HEALTH_KEYSTORE_PASSWORD: ${{ secrets.HEALTH_KEYSTORE_PASSWORD || 'temporary-build-key' }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          else
+            echo "::warning::HEALTH_KEYSTORE_B64 시크릿이 없어 임시 키로 서명함. 업데이트 설치 불가, 지우고 다시 설치해야 함."
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storepass "$HEALTH_KEYSTORE_PASSWORD" \
+              -keypass "$HEALTH_KEYSTORE_PASSWORD" -alias health -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=ThingsForUse Health"
+          fi
+
+      - name: APK 빌드
+        env:
+          HEALTH_KEYSTORE: ${{ runner.temp }}/release.jks
+          HEALTH_KEYSTORE_PASSWORD: ${{ secrets.HEALTH_KEYSTORE_PASSWORD || 'temporary-build-key' }}
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: APK 이름 정리
+        run: cp app/build/outputs/apk/release/app-release.apk health-app.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: health-app-apk
+          path: health-app/health-app.apk
+
+      # 폰에서 바로 받을 수 있게 '러닝·식단 앱 최신' 릴리스에 올린다 (매번 교체)
+      - name: 최신 설치 파일 릴리스
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete health-app-latest --yes --cleanup-tag || true
+          gh release create health-app-latest health-app.apk \
+            --title "러닝·식단 앱 최신 (빌드 ${{ github.run_number }})" \
+            --notes "브랜치 ${{ github.ref_name }} · 커밋 ${{ github.sha }}. 폰에서 health-app.apk를 받아 설치하세요." \
+            --target ${{ github.sha }} --prerelease

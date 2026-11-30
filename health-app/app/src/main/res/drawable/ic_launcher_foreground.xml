@@ -1,0 +1,9 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- 운동화 모양 -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M30,64c0,-4 2,-8 6,-10l8,-4l4,-10h8l2,8c4,4 10,6 16,6c6,0 10,4 10,10v2h-54z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M30,70h54v4a2,2 0,0 1,-2 2h-50a2,2 0,0 1,-2 -2z" />
+</vector>
