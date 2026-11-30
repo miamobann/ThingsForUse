@@ -4,3 +4,7 @@ local.properties
 .idea/
 *.iml
 .kotlin/
+
+# 서명 키는 저장소에 넣지 않는다 (GitHub Actions 시크릿으로 관리)
+*.jks
+*.keystore

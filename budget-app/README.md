@@ -29,6 +29,7 @@
 5. **설정 → 구글 드라이브 저장**에서 백업 파일과 CSV 위치를 고르기 (저장 위치 화면 왼쪽 메뉴의 "드라이브")
 
 업데이트는 새 APK를 받아 그대로 설치하면 돼요. 같은 키로 서명돼서 데이터가 유지돼요.
+서명 키를 바꾼 직후 한 번은 덮어 설치가 안 된다. [서명 키 교체 후 데이터 옮기기](#서명-키-교체-후-데이터-옮기기) 참고.
 
 ## 이중 기록 막기
 
@@ -65,6 +66,72 @@ budget-app/
 - 실제 카드 파일로 확인: `BUDGET_SAMPLES=<xls 폴더> ./gradlew -PcoreOnly :core:test --tests '*SampleFilesCheck*' -i`
   (개인 결제 내역이라 파일은 저장소에 넣지 않아요)
 - APK 빌드는 GitHub Actions(`.github/workflows/budget-app.yml`)가 `budget-app/` 변경마다 해요.
+
+## 서명 키
+
+APK 서명 키는 저장소에 넣지 않는다. GitHub Actions가 저장소 시크릿에서 키 파일을 꺼내 서명한다.
+등록 위치: 저장소 **Settings → Secrets and variables → Actions → New repository secret**
+
+| 시크릿 이름 | 값 |
+|---|---|
+| `BUDGET_KEYSTORE_B64` | Min용 키 파일(`budget.jks`)을 base64로 바꾼 문자열 |
+| `BUDGET_KEYSTORE_PASSWORD` | Min용 키 비밀번호 |
+| `BUDGET_SHARE_KEYSTORE_B64` | 범용판 키 파일(`share.jks`)을 base64로 바꾼 문자열 |
+| `BUDGET_SHARE_KEYSTORE_PASSWORD` | 범용판 키 비밀번호 |
+
+- 키 별칭(alias)은 Min용 `budget`, 범용판 `share`로 고정 (`app/build.gradle.kts`)
+- 시크릿이 하나라도 없으면 그 빌드는 임시 키로 서명하고 Releases에 올리지 않는다 (Actions 아티팩트로만 남음)
+- 로컬 빌드는 환경변수가 없으면 디버그 키로 서명한다
+
+### 키 만들기
+
+JDK의 `keytool`로 만든다. 비밀번호는 키마다 새로 정하고, 키 파일과 비밀번호는 비밀번호 관리자 등 저장소 밖에 보관한다.
+키를 잃어버리면 기존 앱에 업데이트 설치를 할 수 없다.
+
+```bash
+keytool -genkeypair -keystore budget.jks -alias budget -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ThingsForUse Budget"
+keytool -genkeypair -keystore share.jks -alias share -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ThingsForUse Gagyebu"
+```
+
+비밀번호를 물으면 입력한다. 키 비밀번호를 따로 물으면 같은 값으로 둔다 (빌드가 둘을 같은 값으로 읽음).
+
+base64로 바꿔서 나온 한 줄 전체를 `..._B64` 시크릿 값으로 붙여 넣는다.
+
+```bash
+base64 -w0 budget.jks > budget.jks.b64      # 리눅스
+base64 -i budget.jks -o budget.jks.b64      # macOS
+```
+
+윈도우 PowerShell:
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("budget.jks")) | Set-Content budget.jks.b64
+```
+
+`.b64` 파일은 시크릿에 붙여 넣은 뒤 지운다. `*.jks`는 `.gitignore`에 있지만 커밋 전에 한 번 더 확인한다.
+
+### 서명 키 교체 후 데이터 옮기기
+
+키가 바뀐 APK는 기존 앱 위에 설치되지 않는다 ("앱이 설치되지 않았습니다" 또는 "기존 패키지와 서명이 충돌").
+기존 앱을 지우면 폰 안의 데이터도 같이 지워지므로, 지우기 전에 드라이브 백업 JSON을 최신으로 만들어 둔다.
+
+1. **기존 앱**에서 **설정 → 구글 드라이브 저장 → 백업 파일**이 연결돼 있는지 확인 (없으면 연결)
+2. **지금 저장**을 누르고 저장 시각이 방금으로 바뀌었는지 확인
+3. 구글 드라이브 앱에서 `가계부_백업.json`이 방금 시각으로 수정됐는지 확인 (불안하면 PC로도 한 부 받아 둔다)
+4. 기존 앱 삭제
+5. 새 키로 서명된 `budget-app.apk` 설치
+6. 새 앱 → **설정 → 구글 드라이브 저장 → 백업 파일에서 복원** → `가계부_백업.json` 선택 → 복원
+7. 복원 뒤 다시 설정할 것 (백업 파일에 들어 있지 않음)
+   - 알림 읽기·알림 보내기 권한, 필요하면 '제한된 설정 허용'
+   - 지문·비밀번호 잠금
+   - 구글 드라이브 저장의 백업 파일·CSV 연결 (같은 파일을 골라 덮어쓰면 됨)
+   - 구글 시트 연동 주소와 연결 비밀번호
+   - '중복 아님', '고정 지출 아님'으로 뺀 항목 (다시 표시되면 한 번 더 누른다)
+
+백업에 들어가는 것: 결제 내역 전체, 가게별 분류 규칙, 월 예산·예산 자동 여부·마감일, 송금 포함 여부, 카테고리 목록.
+받은 결제 알림 기록과 읽지 못한 알림 원문은 옮겨지지 않는다.
+
+범용판(`com.thingsforuse.gagyebu`) 키를 바꿨다면 범용판을 받은 사람도 같은 순서로 다시 설치해야 한다.
 
 ## 알림 문구가 바뀌어서 못 읽을 때
 
