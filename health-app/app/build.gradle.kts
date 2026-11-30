@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "health.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.thingsforuse.health"
