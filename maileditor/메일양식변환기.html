@@ -91,7 +91,7 @@ h4{margin:18px 0 8px;font-size:13px;color:var(--muted);font-weight:600;letter-sp
 .count{font-size:12px;color:var(--muted)}
 .count.warn{color:var(--danger)}
 .vrow{display:flex;gap:6px;align-items:center;margin-top:7px;flex-wrap:wrap}
-.vrow>label:first-child{width:38px;color:var(--muted);font-size:12.5px;flex:none}
+.vrow>label:first-child{width:44px;white-space:nowrap;color:var(--muted);font-size:12.5px;flex:none}
 .vrow select,.vrow input{flex:1 1 140px}
 .vrow input[type=checkbox],.chk input{flex:none}
 .vrow textarea{flex:1 1 200px;font-family:Consolas,"D2Coding",monospace;font-size:13px;min-height:44px}
@@ -110,6 +110,7 @@ summary b{color:var(--accent);font-weight:600}
 .cur{margin-top:7px;font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cur b{color:var(--text);font-weight:600}
 .cur .empty-val{color:var(--warn)}
+.cur .nl{color:var(--muted);font-weight:400}
 .stylegrid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:6px}
 .stylegrid label{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:2px}
 
@@ -378,7 +379,12 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const uid = () => 'v' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const clone = o => JSON.parse(JSON.stringify(o));
-const N = s => String(s ?? '').toLowerCase().replace(/[\s_\-.()\[\]{}:·]/g, '');
+/* Look-alike dashes (－ – — − ㅡ ‐ ─ …) all count as "-"; zero-width / no-break spaces are ignored.
+   canon() is used wherever values are compared (blank list, REPLACEVAL/BLANKIF, 변환표, 검수). */
+const DASH_RE = /[‐-―−⁃﹘﹣－ㅡ─━ーｰ]/g;
+const INVIS_RE = /[​-‍⁠﻿­]/g;
+const canon = s => String(s ?? '').replace(INVIS_RE, '').replace(/[ 　]/g, ' ').replace(DASH_RE, '-').trim().toLowerCase();
+const N = s => canon(s).replace(/[\s_\-.()\[\]{}:·]/g, '');
 let toastTimer;
 function toast(msg, err) {
   const t = $('#toast'); t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
@@ -436,7 +442,7 @@ function normVar(v) {
   srcs = srcs.map(s => ({ col: s.col || '', useFixed: !!s.useFixed, fixed: s.fixed || '' }));
   const o = Object.assign({
     id: uid(), name: '변수', kind: 'text', fmt: 'text', dateFmt: 'MMMM D, YYYY', joiner: ' ',
-    removeEmpty: false, formula: '', map: { on: false, rows: [], fallback: 'keep', def: '' }, style: { b: '', i: '', u: '', color: '', size: '' }
+    removeEmpty: false, zipLines: false, lineSep: '\\n', blankOn: false, blankVals: '-', formula: '', map: { on: false, rows: [], fallback: 'keep', def: '' }, style: { b: '', i: '', u: '', color: '', size: '' }
   }, v, {
     srcs,
     map: Object.assign({ on: false, rows: [], fallback: 'keep', def: '' }, v.map),
@@ -1030,6 +1036,13 @@ const FX = {
   SEARCH: F(2, 3, (f, t, s = 1) => { const i = fxStr(t).toLowerCase().indexOf(fxStr(f).toLowerCase(), Math.trunc(fxNum(s)) - 1); if (i < 0) throw new FxError('#VALUE!', `"${fxStr(f)}"을(를) 찾지 못했습니다`); return i + 1; }),
   CONCAT: F(1, Infinity, (...a) => a.map(fxStr).join('')),
   CONCATENATE: F(1, Infinity, (...a) => a.map(fxStr).join('')),
+  ZIPLINES: F(3, Infinity, (d, ...a) => zipLines(fxStr(d), a).text),
+  CHAR: F(1, 1, n => { const c = Math.trunc(fxNum(n)); if (c < 1 || c > 0xFFFF) throw new FxError('#VALUE!', 'CHAR에는 1~65535 숫자가 필요합니다'); return String.fromCharCode(c); }),
+  REPLACEVAL: L(3, Infinity, (a, c) => {
+    if ((a.length - 1) % 2) throw new FxError('#N/A', 'REPLACEVAL은 (값, 찾을 값, 바꿀 값, 찾을 값2, 바꿀 값2, …)처럼 짝을 맞춰 주세요');
+    return replacePerPart(a, c, a.slice(1).map(x => fxEval(x, c)));
+  }),
+  BLANKIF: L(2, Infinity, (a, c) => replacePerPart(a, c, a.slice(1).flatMap(x => [fxEval(x, c), '']))),
   TEXTJOIN: F(3, Infinity, (d, ign, ...a) => { const ig = fxBool(ign); return a.map(fxStr).filter(x => !ig || x !== '').join(fxStr(d)); }),
   TEXTBEFORE: F(2, 6, (t, d, inst, mm, me, nf) => { const r = fxNth(t, d, inst, true); if (r === null) { if (nf !== undefined) return nf; throw new FxError('#N/A', `구분자 "${fxStr(d)}"을(를) 찾지 못했습니다`); } return r; }),
   TEXTAFTER: F(2, 6, (t, d, inst, mm, me, nf) => { const r = fxNth(t, d, inst, false); if (r === null) { if (nf !== undefined) return nf; throw new FxError('#N/A', `구분자 "${fxStr(d)}"을(를) 찾지 못했습니다`); } return r; }),
@@ -1078,6 +1091,8 @@ const FX_PRESETS = [
   ['특정 글자 뒤부터 — Seoul / COEX → COEX', 'TRIM(TEXTAFTER(값, "/", 1, 0, 0, 값))'],
   ['구분자로 나눈 n번째 조각 — A, B, C → B', 'SPLIT(값, ",", 2)'],
   ['다른 열과 이어 붙이기', '값 & " " & [다른 열 이름]'],
+  ['"-"만 들어 있으면 빈칸으로', 'BLANKIF(값, "-")'],
+  ['특정 값을 다른 값으로', 'REPLACEVAL(값, "TBD", "추후 안내", "-", "")'],
   ['비어 있으면 다른 문구', 'IF(값 = "", "TBD", 값)'],
   ['값에 따라 다른 문구', 'SWITCH(값, "KR", "안녕하세요", "JP", "こんにちは", "Hello")'],
   ['모두 대문자', 'UPPER(값)'],
@@ -1088,11 +1103,12 @@ const FX_PRESETS = [
 const FX_HELP = `<div class="fxhelp">
   <p><code>값</code> = 위 '값'에서 고른 열(또는 고정값)의 내용 (여러 개면 합친 결과) · <code>값1</code>, <code>값2</code>… = 각각의 데이터 · <code>[열 이름]</code> = 같은 행의 다른 열 · 글자는 <code>"큰따옴표"</code> · <code>&amp;</code>로 이어 붙이기 · 맨 앞 <code>=</code>는 있어도 없어도 됩니다.</p>
   <p><b>자르기</b> LEFT(값,n) · RIGHT(값,n) · MID(값,시작,n) · TEXTBEFORE(값,"구분자") · TEXTAFTER(값,"구분자") · SPLIT(값,"구분자",n번째)</p>
-  <p><b>바꾸기</b> SUBSTITUTE(값,"찾을것","바꿀것") · REPLACE · TRIM · UPPER · LOWER · PROPER · REGEXREPLACE(값,"패턴","바꿀것")</p>
+  <p><b>값 통째로 바꾸기</b> REPLACEVAL(값,"찾을 값","바꿀 값",…) · BLANKIF(값,"-","N/A") — 값(또는 셀 안의 한 줄) 전체가 같을 때만. A-1024의 "-"는 안 건드림. 합친 <code>값</code>이나 <code>값1 &amp; " " &amp; 값2</code>처럼 이어 붙인 것에 쓰면 이어 붙이기 전 조각마다 적용. 다른 함수와 함께 쓸 땐 안쪽에: UPPER(REPLACEVAL(…))</p>
+  <p><b>글자 바꾸기</b> SUBSTITUTE(값,"찾을것","바꿀것") — 들어 있는 글자 전부 · REPLACE · TRIM · UPPER · LOWER · PROPER · REGEXREPLACE(값,"패턴","바꿀것")</p>
   <p><b>찾기</b> FIND · SEARCH · LEN · REGEXEXTRACT(값,"패턴") · REGEXMATCH</p>
   <p><b>조건</b> IF(조건,참,거짓) · IFS · SWITCH(값,"a","결과a",…,"기본") · IFERROR(수식,"오류시") · AND · OR · NOT · ISBLANK · EXACT</p>
   <p><b>숫자·날짜</b> TEXT(값,"yyyy-mm-dd") · TEXT(값,"#,##0") · VALUE · ROUND · INT · ABS · MOD · SUM · TODAY()</p>
-  <p><b>합치기</b> CONCAT · TEXTJOIN(", ",TRUE,…) · REPT · 비교: = &lt;&gt; &lt; &gt; &lt;= &gt;=</p>
+  <p><b>합치기</b> CONCAT · TEXTJOIN(", ",TRUE,…) · ZIPLINES(" ",값1,값2) 여러 줄을 줄끼리 짝지어 합치기 · CHAR(10) 줄바꿈 (예: SUBSTITUTE(값, CHAR(10), ", ")) · REPT · 비교: = &lt;&gt; &lt; &gt; &lt;= &gt;=</p>
   <p><b>패턴(정규식)</b> <code>\\d</code> 숫자 · <code>\\D</code> 숫자 아닌 것 · <code>\\s</code> 공백 · <code>^</code> 시작 · <code>$</code> 끝 · <code>.*?</code> 아무 글자</p>
 </div>`;
 function refCell(ri, name) {
@@ -1112,17 +1128,84 @@ function cellOf(ri, col) {
   return { txt: String(txt ?? ''), raw };
 }
 function computeVal(v, ri) { return computeValEx(v, ri).val; }
+/* "-, N/A ,없음" → ["-","n/a","없음"] (compared trimmed, case-insensitive) */
+const blankList = s => String(s ?? '').split(',').map(canon).filter(x => x !== '');
+/* Replace whole values (each line compared on its own). pairs = [find1, to1, find2, to2, ...] */
+function replaceWhole(text, pairs) {
+  const lines = fxStr(text).replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  for (const l of lines) {
+    const key = canon(l); let r = l, hit = false;
+    for (let i = 0; i + 1 < pairs.length; i += 2) if (canon(fxStr(pairs[i])) === key) { r = fxStr(pairs[i + 1]); hit = true; break; }
+    if (hit && r.trim() === '' && lines.length > 1) continue; // a line replaced by blank disappears
+    out.push(r);
+  }
+  return out.every(l => l.trim() === '') ? '' : out.join('\n');
+}
+/* REPLACEVAL/BLANKIF compare whole values. When the first argument is built from several pieces —
+   the combined `값` of several data, or pieces joined with & / CONCAT (값1 & " " & 값2, 값 & [직함]) —
+   the replacement is applied to each piece before joining, so a "-" piece is caught.
+   Text written in the formula itself (" ", ", ") is left as is. */
+function replacePerPart(args, ctx, pairs) {
+  let pushed = false;
+  const walk = n => {
+    if (n.k === 'lit') return n.v;
+    if (n.k === 'val' && ctx.values && ctx.values.length > 1 && ctx.rejoin) { pushed = true; return ctx.rejoin(ctx.values.map(p => replaceWhole(p, pairs))); }
+    if (n.k === 'bin' && n.o === '&') { pushed = true; return fxStr(walk(n.a)) + fxStr(walk(n.b)); }
+    if (n.k === 'fn' && (n.n === 'CONCAT' || n.n === 'CONCATENATE')) { pushed = true; return n.args.map(a => fxStr(walk(a))).join(''); }
+    return replaceWhole(fxEval(n, ctx), pairs);
+  };
+  const r = walk(args[0]);
+  if (!pushed) return r;
+  // pieces that became blank can leave doubled spaces behind
+  return fxStr(r).split('\n').map(l => l.replace(/ {2,}/g, ' ').trim()).join('\n');
+}
+/* Combine the pieces of a multi-data variable the way its settings say. */
+function joinParts(v, parts) {
+  const j = String(v.joiner ?? ' ').replace(/\\n/g, '\n');
+  if (v.zipLines) {
+    const z = zipLines(j, parts, v.srcs.map(s => s.useFixed));
+    const ls = String(v.lineSep ?? '\\n').replace(/\\n/g, '\n');
+    return { txt: ls === '\n' ? z.text : z.text.split('\n').join(ls), lineCounts: z.counts };
+  }
+  return { txt: parts.filter(p => p !== '').join(j), lineCounts: null };
+}
+/* Pair up the lines inside several cells: ["사과\n배","1200원\n1500원"] → "사과 1200원\n배 1500원".
+   A one-line value marked `repeat` (fixed values) is repeated on every line. */
+function zipLines(joiner, texts, repeat) {
+  // keep leading empty lines (a blanked first line must still hold its place); drop trailing ones
+  const L = texts.map(t => { const s = fxStr(t).replace(/\r\n?/g, '\n'); if (s.trim() === '') return []; const a = s.split('\n').map(x => x.trim()); while (a.length && a[a.length - 1] === '') a.pop(); return a; });
+  const n = Math.max(0, ...L.map(a => a.length));
+  const lines = [];
+  for (let i = 0; i < n; i++) {
+    const line = L.map((a, k) => (repeat && repeat[k] && a.length === 1 ? a[0] : a[i]) ?? '').filter(x => x !== '').join(joiner);
+    if (line !== '') lines.push(line);
+  }
+  return { text: lines.join('\n'), counts: L.map(a => a.length) };
+}
 function computeValEx(v, ri) {
   let txt = '', raw = '', err = null;
   if (needsData(v) && !hasData()) return { val: v.kind === 'link' ? '' : `[${v.name}]`, err: null };
   const cells = v.srcs.map(s => s.useFixed ? { txt: s.fixed || '', raw: s.fixed || '' } : cellOf(ri, s.col));
-  const parts = cells.map(c => String(c.txt ?? '').trim());
+  let parts = cells.map(c => String(c.txt ?? '').replace(INVIS_RE, '').trim());
+  let blanked = 0;
+  if (v.blankOn) {
+    const list = blankList(v.blankVals);
+    parts = parts.map((p, k) => {
+      if (p === '' || v.srcs[k].useFixed) return p;
+      const lines = p.replace(/\r\n?/g, '\n').split('\n');
+      const out = lines.map(l => (list.includes(canon(l)) ? (blanked++, '') : l));
+      if (out.every(l => l.trim() === '')) { cells[k] = { txt: '', raw: '' }; return ''; }
+      return (v.zipLines ? out : out.filter(l => l.trim() !== '')).join('\n');
+    });
+  }
+  let lineCounts = null;
   if (cells.length === 1) { txt = parts[0]; raw = cells[0].raw; }
-  else { const j = String(v.joiner ?? ' ').replace(/\\n/g, '\n'); txt = parts.filter(p => p !== '').join(j); raw = txt; }
-  const tr = { parts, input: txt, fxOn: false, fxOut: null, mapMiss: false, mapKey: '', dateFail: false };
+  else { ({ txt, lineCounts } = joinParts(v, parts)); raw = txt; }
+  const tr = { parts, input: txt, lineCounts, blanked, fxOn: false, fxOut: null, mapMiss: false, mapKey: '', dateFail: false };
   if (v.fmt === 'formula' && String(v.formula || '').trim()) {
     tr.fxOn = true;
-    try { const r = fxEval(fxCompile(v.formula), { value: txt, values: parts, ref: name => refCell(ri, name) }); txt = fxStr(r).trim(); raw = txt; tr.fxOut = txt; }
+    try { const r = fxEval(fxCompile(v.formula), { value: txt, values: parts, rejoin: ps => joinParts(v, ps).txt, ref: name => refCell(ri, name) }); txt = fxStr(r).trim(); raw = txt; tr.fxOut = txt; }
     catch (e) { err = e instanceof FxError ? e : new FxError('#ERR', e.message); txt = ''; raw = ''; }
   }
   if (v.map.on && v.map.rows.length && !err) {
@@ -1302,11 +1385,15 @@ function audit() {
         v.srcs.forEach((s, i) => {
           if (s.useFixed || !s.col || !S.data.headers.includes(s.col)) return;
           const p = tr.parts[i] ?? ''; const lbl = v.srcs.length > 1 ? ` (값${i + 1}: ${s.col})` : '';
-          if (p !== '' && PLACEHOLDER_RE.test(p)) add(ri, v.name, 'warn', `사실상 빈 값이 들어 있습니다${lbl}`, p);
+          if (p !== '' && PLACEHOLDER_RE.test(canon(p))) add(ri, v.name, 'warn', `사실상 빈 값이 들어 있습니다${lbl} — 변수 카드의 '이런 값은 빈칸으로 처리'로 지울 수 있습니다`, p);
           else if (p === '' && v.srcs.length > 1 && r.val !== '') add(ri, v.name, 'warn', `합치는 데이터 중 일부가 비어 있습니다${lbl}`, '');
         });
+        if (tr.lineCounts) {
+          const cs = v.srcs.map((s, i) => ({ i, n: tr.lineCounts[i], fixed: s.useFixed })).filter(x => !x.fixed && x.n > 0);
+          if (new Set(cs.map(x => x.n)).size > 1) add(ri, v.name, 'warn', `줄 수가 서로 달라 짝이 어긋날 수 있습니다 (${cs.map(x => `값${x.i + 1} ${x.n}줄`).join(' · ')})`, r.val.replace(/\n/g, ' ⏎ '));
+        }
         if (r.err) { add(ri, v.name, 'error', `수식 오류 — ${r.err.message}`, tr.input); return; }
-        if (r.val !== '' && PLACEHOLDER_RE.test(r.val)) { if (!tr.parts.some(p => PLACEHOLDER_RE.test(p))) add(ri, v.name, 'warn', '결과가 사실상 빈 값입니다', r.val); return; }
+        if (r.val !== '' && PLACEHOLDER_RE.test(canon(r.val))) { if (!tr.parts.some(p => PLACEHOLDER_RE.test(canon(p)))) add(ri, v.name, 'warn', '결과가 사실상 빈 값입니다', r.val); return; }
         if (r.val === '') {
           if (!v.removeEmpty) {
             if (tr.fxOn && tr.input !== '') add(ri, v.name, 'error', '수식 결과가 비어 있습니다', tr.input);
@@ -1321,7 +1408,7 @@ function audit() {
         if (unbalanced(r.val)) add(ri, v.name, 'warn', '괄호·따옴표의 짝이 맞지 않습니다 (잘림 의심)', r.val);
         else if (/[-–,&/(+:;]$/.test(r.val)) add(ri, v.name, 'warn', '끝이 끊긴 모양입니다 (잘림 의심)', r.val);
       });
-      if (v.kind === 'text') outliers(res.map(r => (r.err || PLACEHOLDER_RE.test(r.val) ? null : r.val))).forEach(o => add(o.ri, v.name, 'warn', o.msg, o.val));
+      if (v.kind === 'text') outliers(res.map(r => (r.err || PLACEHOLDER_RE.test(canon(r.val)) ? null : r.val))).forEach(o => add(o.ri, v.name, 'warn', o.msg, o.val));
     }
     if (st.toCol && S.data.headers.includes(st.toCol)) {
       const seen = new Map();
@@ -1680,7 +1767,7 @@ function curValHtml(v) {
   if (!hasData() && needsData(v)) return '데이터를 불러오면 여기에 현재 행 값이 보입니다';
   const { val, err } = computeValEx(v, S.cur);
   if (err) return `${hasData() ? esc(rowLabel(S.cur)) : '값'} → <span class="empty-val">(수식 오류)</span>`;
-  return `${hasData() ? esc(rowLabel(S.cur)) : '값'} → ${val === '' ? `<span class="empty-val">(비어 있음${v.removeEmpty ? ' · 줄 삭제' : ''})</span>` : `<b>${esc(val)}</b>`}`;
+  return `${hasData() ? esc(rowLabel(S.cur)) : '값'} → ${val === '' ? `<span class="empty-val">(비어 있음${v.removeEmpty ? ' · 줄 삭제' : ''})</span>` : `<b>${esc(val).replace(/\n/g, ' <span class="nl">⏎</span> ')}</b>`}`;
 }
 const JOINERS = [[' ', '공백 ( )'], [', ', '쉼표 (, )'], [' / ', '슬래시 ( / )'], [' - ', '하이픈 ( - )'], ['\\n', '줄바꿈'], ['', '붙여 쓰기 (구분 없음)']];
 function srcRowsHtml(v) {
@@ -1691,13 +1778,23 @@ function srcRowsHtml(v) {
       ${multi ? `<button class="icon" data-act="srcdel" data-si="${i}" title="이 데이터 빼기">✕</button>` : ''}
     </div>`).join('');
   h += `<div class="vrow"><label></label><button data-act="srcadd" title="다른 열이나 고정값을 함께 넣기">+ 데이터 추가</button></div>`;
+  h += `<div class="vrow"><label></label><label class="chk" title="데이터에 이 값만 들어 있으면 빈칸으로 봅니다. 셀 안에 여러 줄이 있으면 줄마다 따로 봅니다. 쉼표로 여러 개."><input type="checkbox" data-f="blankOn"${v.blankOn ? ' checked' : ''}> 이런 값은 빈칸으로 처리</label>
+      <input data-f="blankVals" value="${esc(v.blankVals)}" placeholder="-, N/A, 없음" title="쉼표로 구분. 값 전체가 같을 때만 (A-1024의 '-'는 그대로)"${v.blankOn ? '' : ' hidden'}></div>`;
   if (multi) {
     const known = JOINERS.some(j => j[0] === v.joiner);
-    h += `<div class="vrow"><label>합치기</label>
+    h += `<div class="vrow"><label title="${v.zipLines ? '한 줄 안에서 데이터 사이에 넣을 구분자' : '데이터 사이에 넣을 구분자'}">${v.zipLines ? '줄 안' : '합치기'}</label>
       <select data-f="joiner">${JOINERS.map(j => `<option value="${esc(j[0])}"${j[0] === v.joiner ? ' selected' : ''}>${j[1]}</option>`).join('')}<option value="__custom"${known ? '' : ' selected'}>직접 입력…</option></select>
       ${known ? '' : `<input data-f="joinerCustom" value="${esc(v.joiner)}" placeholder="구분 글자">`}
     </div>
-    <p class="hint" style="margin-left:44px">빈 값은 건너뛰고 합칩니다. '직접 수식 입력'에서는 <code>값1</code>, <code>값2</code>…로 하나씩 쓸 수 있습니다.</p>`;
+    <div class="vrow"><label></label><label class="chk" title="셀 안에 엔터(Alt+Enter)로 여러 줄이 있을 때, 1번째 줄끼리·2번째 줄끼리 합쳐 줄마다 한 줄로 만듭니다"><input type="checkbox" data-f="zipLines"${v.zipLines ? ' checked' : ''}> 셀 안의 여러 줄을 줄끼리 짝지어 합치기</label></div>
+    ${v.zipLines ? (() => {
+      const lk = JOINERS.some(j => j[0] === v.lineSep);
+      return `<div class="vrow"><label title="짝지어 만든 줄과 줄 사이에 넣을 구분자">줄 사이</label>
+      <select data-f="lineSep">${JOINERS.map(j => `<option value="${esc(j[0])}"${j[0] === v.lineSep ? ' selected' : ''}>${j[1]}</option>`).join('')}<option value="__custom"${lk ? '' : ' selected'}>직접 입력…</option></select>
+      ${lk ? '' : `<input data-f="lineSepCustom" value="${esc(v.lineSep)}" placeholder="구분 글자">`}
+    </div>`;
+    })() : ''}
+    <p class="hint" style="margin-left:44px">${v.zipLines ? '예: "사과⏎배"와 "1200원⏎1500원" → "사과 1200원⏎배 1500원". 고정값은 모든 줄에 붙습니다.' : '빈 값은 건너뛰고 합칩니다.'} '직접 수식 입력'에서는 <code>값1</code>, <code>값2</code>…로 하나씩 쓸 수 있습니다.</p>`;
   }
   return h;
 }
@@ -2050,6 +2147,8 @@ function bind() {
       }
       case 'fixed': v.srcs[+e.target.dataset.si].fixed = val; break;
       case 'joinerCustom': v.joiner = val; break;
+      case 'lineSepCustom': v.lineSep = val; break;
+      case 'blankVals': v.blankVals = val; renderDataTable(); break;
       case 'dateFmt': v.dateFmt = val; break;
       case 'formula': v.formula = val; break;
       case 'mk': v.map.rows[+e.target.dataset.i].k = val; break;
@@ -2066,10 +2165,13 @@ function bind() {
     const t = e.target; let structural = false;
     switch (f) {
       case 'src': { const s = v.srcs[+t.dataset.si]; if (t.value === '__fixed') s.useFixed = true; else { s.useFixed = false; s.col = t.value; } structural = true; break; }
+      case 'lineSep': if (t.value === '__custom') { t.insertAdjacentHTML('afterend', `<input data-f="lineSepCustom" value="" placeholder="구분 글자">`); t.nextElementSibling.focus(); return; } v.lineSep = t.value; break;
       case 'joiner': if (t.value === '__custom') { t.insertAdjacentHTML('afterend', `<input data-f="joinerCustom" value="" placeholder="구분 글자">`); t.nextElementSibling.focus(); return; } v.joiner = t.value; break;
       case 'fmt': v.fmt = t.value; structural = true; break;
       case 'datePreset': if (t.value === '__custom') { const inp = $('[data-f="dateFmt"]', t.closest('.var')); inp.hidden = false; inp.focus(); return; } v.dateFmt = t.value; structural = true; break;
       case 'removeEmpty': v.removeEmpty = t.checked; break;
+      case 'zipLines': v.zipLines = t.checked; structural = true; break;
+      case 'blankOn': v.blankOn = t.checked; structural = true; break;
       case 'fxPreset': {
         if (t.value === '') return; const pf = FX_PRESETS[+t.value][1];
         if (String(v.formula || '').trim() && v.formula.trim() !== pf && !confirm('지금 수식을 이 수식으로 바꿀까요?')) { t.value = ''; return; }
