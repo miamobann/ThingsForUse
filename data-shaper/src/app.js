@@ -2236,10 +2236,11 @@ function migrateOldStore() {
   } catch (e) { /* 무시 */ }
 }
 
-// ───────────────────────── 새로고침 복원 (같은 탭 한정) ─────────────────────────
+// ───────────────────────── 작업 복원 ─────────────────────────
 // 파일 내용과 작업 상태를 이 PC 브라우저의 IndexedDB에 저장. 서버 전송 없음.
-// 탭마다 sessionStorage 토큰을 두고, 토큰이 같을 때(새로고침)만 복원.
-// 열려 있는 탭은 30초마다 표시를 갱신하고, 2분 넘게 갱신 없는 저장분(닫힌 탭)은 지움.
+// 탭마다 sessionStorage 토큰. 같은 탭(새로고침)이면 바로 복원.
+// 새 탭이면 닫힌 탭의 마지막 작업 하나를 '이어서 하기'로 제안. 열린 탭은 30초마다 alive 갱신.
+// 닫힌 탭 저장분은 가장 최근 것 하나만 남기고 정리. '닫기'·'새로 시작'으로 삭제.
 const SESS_DB = 'data-shaper-session';
 const ALIVE_MS = 30000, STALE_MS = 120000;
 let sessToken = null, sessSaveTimer = null;
@@ -2289,32 +2290,104 @@ async function clearSession() {
   if (!sessToken) return;
   try { await idbDel('files', sessToken); await idbDel('states', sessToken); } catch (e) { /* 무시 */ }
 }
-// 닫힌 탭이 남긴 저장분 정리
+// 지금 열려 있는 다른 탭 토큰 묻기 (BroadcastChannel, 이 PC 브라우저 안에서만)
+let sessChan = null;
+function liveTokens(wait = 250) {
+  return new Promise((res) => {
+    if (!sessChan) { res(null); return; }
+    const got = new Set();
+    const on = (e) => { if (e.data && e.data.t === 'here') got.add(e.data.k); };
+    sessChan.addEventListener('message', on);
+    sessChan.postMessage({ t: 'who' });
+    setTimeout(() => { sessChan.removeEventListener('message', on); res(got); }, wait);
+  });
+}
+// 닫힌 탭이 남긴 저장분 정리: 가장 최근 것 하나만 남기고 그 키를 돌려줌
 async function sweepSessions() {
+  let keep = null;
   try {
-    const keys = await idbAll('states');
-    for (const k of keys) {
+    const live = await liveTokens();
+    const closed = [];
+    for (const k of await idbAll('states')) {
       if (k === sessToken) continue;
       const st = await idbGet('states', k);
-      if (!st || Date.now() - (st.alive || 0) > STALE_MS) { await idbDel('states', k); await idbDel('files', k); }
+      if (!st) continue;
+      const gone = live ? !live.has(k) : (st.closed || Date.now() - (st.alive || 0) > STALE_MS);
+      if (gone) closed.push([k, st.alive || 0]);
     }
+    closed.sort((a, b) => b[1] - a[1]);
+    for (const [k] of closed.slice(1)) { await idbDel('states', k); await idbDel('files', k); }
+    if (closed.length && await idbGet('files', closed[0][0])) keep = closed[0][0];
     // 상태 없이 파일만 남은 것도 정리
     for (const k of await idbAll('files')) {
       if (k !== sessToken && !(await idbGet('states', k))) await idbDel('files', k);
     }
   } catch (e) { /* 무시 */ }
+  return keep;
+}
+function flushSession(closing) {
+  if (!sessToken || !S.wb) return;
+  clearTimeout(sessSaveTimer);
+  idbPut('states', sessToken, { ...sessionState(), closed: !!closing }).catch(() => {});
+}
+function agoText(t) {
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 1) return '방금 전';
+  if (m < 60) return `${m}분 전`;
+  const hh = Math.round(m / 60);
+  if (hh < 24) return `${hh}시간 전`;
+  return `${Math.round(hh / 24)}일 전`;
+}
+// 새 탭: 이전 작업 이어서 하기 제안
+function offerResume(key, st) {
+  const box = $('resume');
+  const sheets = Object.values(st.sheets || {});
+  const steps = sheets.reduce((a, x) => a + ((x.steps || []).length), 0);
+  box.textContent = '';
+  box.append(
+    h('div', { class: 'resume-t' }, '이전 작업'),
+    h('div', { class: 'resume-f' }, st.fileName || '(이름 없음)'),
+    h('div', { class: 'resume-m' }, [st.sheet && Object.keys(st.sheets || {}).length > 1 ? `시트 ${st.sheet}` : '', `가공 단계 ${steps}개`, agoText(st.alive || 0)].filter(Boolean).join(' · ')),
+    h('div', { class: 'resume-a' },
+      h('button', { class: 'btn primary', id: 'btnResume', onclick: async () => {
+        box.hidden = true;
+        // 이 탭 것으로 옮김
+        try {
+          const f = await idbGet('files', key);
+          await idbPut('files', sessToken, f); await idbPut('states', sessToken, { ...st, closed: false });
+          await idbDel('files', key); await idbDel('states', key);
+        } catch (e) { toast('이전 작업을 불러오지 못함', true); return; }
+        await restoreFrom(sessToken, '이전 작업 이어서 열기');
+      } }, '이어서 하기'),
+      h('button', { class: 'btn ghost', id: 'btnDiscard', onclick: async () => {
+        box.hidden = true;
+        try { await idbDel('files', key); await idbDel('states', key); } catch (e) { /* 무시 */ }
+      } }, '지우고 새로 시작')));
+  box.hidden = false;
 }
 async function initSession() {
   try {
     sessToken = sessionStorage.getItem('data-shaper-tab');
     if (!sessToken) { sessToken = `${Date.now()}-${Math.random().toString(36).slice(2)}`; sessionStorage.setItem('data-shaper-tab', sessToken); }
   } catch (e) { sessToken = null; return; }
-  await sweepSessions();
+  try {
+    sessChan = new BroadcastChannel('data-shaper-session');
+    sessChan.onmessage = (e) => { if (e.data && e.data.t === 'who') sessChan.postMessage({ t: 'here', k: sessToken }); };
+  } catch (e) { sessChan = null; }
+  const prev = await sweepSessions();
   setInterval(() => { if (S.wb) idbPut('states', sessToken, sessionState()).catch(() => {}); }, ALIVE_MS);
+  // 페이지 떠날 때 마지막 상태 바로 저장
+  window.addEventListener('pagehide', () => flushSession(true));
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSession(); });
+  if (await restoreFrom(sessToken, '새로고침 전 화면 복원')) return;
+  if (prev) { try { const st = await idbGet('states', prev); if (st) offerResume(prev, st); } catch (e) { /* 무시 */ } }
+}
+async function restoreFrom(key, msg) {
   let f, st;
-  try { f = await idbGet('files', sessToken); st = await idbGet('states', sessToken); } catch (e) { return; }
-  if (!f || !st) return;
+  try { f = await idbGet('files', key); st = await idbGet('states', key); } catch (e) { return false; }
+  if (!f || !st) return false;
   await openFile(new File([f.buf], f.name), { restore: true });
+  if (!S.wb) return false;
   if (!S.wb) return;
   for (const [sn, x] of Object.entries(st.sheets || {})) {
     const sh = S.sheets[sn]; if (!sh) continue;
@@ -2330,7 +2403,8 @@ async function initSession() {
   $('ruleName').value = st.ruleName || '';
   renderFile(); renderRead(); refresh(true); renderRules();
   if (st.outName) $('outName').value = st.outName;
-  toast('새로고침 전 화면 복원');
+  toast(msg);
+  return true;
 }
 function closeFile() {
   clearSession();
@@ -2346,6 +2420,7 @@ function closeFile() {
 // ───────────────────────── 파일 열기 ─────────────────────────
 async function openFile(file, opt = {}) {
   if (!file) return;
+  if ($('resume')) $('resume').hidden = true;
   try {
     const { wb, csv } = await readWorkbook(file);
     if (!opt.restore) await saveSessionFile(file.name, await file.arrayBuffer());

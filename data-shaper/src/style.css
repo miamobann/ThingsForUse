@@ -349,7 +349,16 @@ table.grid { border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
 .seg-b.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow); font-weight: 600; }
 
 /* 파일 놓기 */
-.drop { flex: 1; display: grid; place-items: center; padding: 24px; }
+.drop { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 24px; }
+.resume {
+  width: min(520px, 100%); border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2);
+  padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
+}
+.resume[hidden] { display: none; }
+.resume-t { font-size: 12px; color: var(--text-3); }
+.resume-f { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.resume-m { font-size: 12.5px; color: var(--text-2); }
+.resume-a { display: flex; gap: 8px; margin-top: 8px; }
 .drop-box {
   width: min(520px, 100%); border: 2px dashed var(--line-2); border-radius: 16px; padding: 48px 24px; text-align: center;
   background: var(--bg); transition: border-color .15s, background .15s;
