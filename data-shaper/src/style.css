@@ -381,3 +381,18 @@ table.grid { border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
   .main { min-height: 70vh; }
   .out-name { width: 160px; }
 }
+
+/* 칸 수정 */
+.grid td.ed { position: relative; }
+.grid td.ed::after { content: ''; position: absolute; top: 0; right: 0; border-style: solid; border-width: 0 7px 7px 0; border-color: transparent var(--warn) transparent transparent; }
+.grid td.editing { padding: 0; }
+.grid td.editing input {
+  display: block; width: 100%; box-sizing: border-box; font: inherit; color: var(--text); background: var(--surface);
+  border: 2px solid var(--accent); border-radius: 0; padding: 3px 6px; outline: none; min-width: 80px;
+}
+.legend .l-ed { background: var(--surface); border: 1px solid var(--line-2); position: relative; }
+.legend .l-ed::after { content: ''; position: absolute; top: -1px; right: -1px; border-style: solid; border-width: 0 6px 6px 0; border-color: transparent var(--warn) transparent transparent; }
+.edits { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
+.edits .hint { color: var(--text-3); }
+.edits b { color: var(--warn); }
+.edits .btn { padding: 2px 8px; font-size: 12px; }
