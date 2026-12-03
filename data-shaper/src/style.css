@@ -349,7 +349,16 @@ table.grid { border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
 .seg-b.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow); font-weight: 600; }
 
 /* 파일 놓기 */
-.drop { flex: 1; display: grid; place-items: center; padding: 24px; }
+.drop { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 24px; }
+.resume {
+  width: min(520px, 100%); border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2);
+  padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
+}
+.resume[hidden] { display: none; }
+.resume-t { font-size: 12px; color: var(--text-3); }
+.resume-f { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.resume-m { font-size: 12.5px; color: var(--text-2); }
+.resume-a { display: flex; gap: 8px; margin-top: 8px; }
 .drop-box {
   width: min(520px, 100%); border: 2px dashed var(--line-2); border-radius: 16px; padding: 48px 24px; text-align: center;
   background: var(--bg); transition: border-color .15s, background .15s;
@@ -372,3 +381,18 @@ table.grid { border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
   .main { min-height: 70vh; }
   .out-name { width: 160px; }
 }
+
+/* 칸 수정 */
+.grid td.ed { position: relative; }
+.grid td.ed::after { content: ''; position: absolute; top: 0; right: 0; border-style: solid; border-width: 0 7px 7px 0; border-color: transparent var(--warn) transparent transparent; }
+.grid td.editing { padding: 0; }
+.grid td.editing input {
+  display: block; width: 100%; box-sizing: border-box; font: inherit; color: var(--text); background: var(--surface);
+  border: 2px solid var(--accent); border-radius: 0; padding: 3px 6px; outline: none; min-width: 80px;
+}
+.legend .l-ed { background: var(--surface); border: 1px solid var(--line-2); position: relative; }
+.legend .l-ed::after { content: ''; position: absolute; top: -1px; right: -1px; border-style: solid; border-width: 0 6px 6px 0; border-color: transparent var(--warn) transparent transparent; }
+.edits { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
+.edits .hint { color: var(--text-3); }
+.edits b { color: var(--warn); }
+.edits .btn { padding: 2px 8px; font-size: 12px; }

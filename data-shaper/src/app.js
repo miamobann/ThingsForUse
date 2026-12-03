@@ -14,13 +14,14 @@ const S = {
   wb: null,
   isCsv: false,
   sheet: null,
-  sheets: {},     // 시트명 → { grid, merges, read, steps, toggled:Set, detected }
+  sheets: {},     // 시트명 → { grid, merges, read, steps, toggled:Set, detected, edits:Map('r,c' → 값) }
   view: 'result',
   fmtView: true,  // 미리보기에 엑셀 서식 표시
   colStyles: null,
   base: null,     // 읽기 설정 적용한 표 + 행 정보
   out: null,      // 최종 결과 표
   stepInfo: [],   // 단계별 { inCols, rows, cols, error, warn }
+  undo: [],       // 칸 수정 되돌리기 [{ sheet, key, had, prev }]
 };
 
 const $ = (id) => document.getElementById(id);
@@ -251,8 +252,26 @@ function subtotalReason(row, ncols) {
   if (ncols >= 4 && n > 0 && n <= Math.ceil(ncols * 0.25)) return '빈 칸 많음';
   return null;
 }
+// ───────────────────────── 원본 칸 수정 ─────────────────────────
+// 미리보기에서 고친 값은 원본 칸(시트 줄·열 번호)에 저장. 가공 단계는 고친 값으로 다시 계산.
+// 파일마다 다른 데이터라 규칙에는 안 넣고 작업 복원에만 저장.
+function editKey(r, c) { return `${r},${c}`; }
+function applyEdits(g, sh) {
+  if (!sh.edits || !sh.edits.size) return g;
+  for (const [k, v] of sh.edits) {
+    const [r, c] = k.split(',').map(Number);
+    if (!g[r]) continue;
+    while (g[r].length <= c) g[r].push(null);
+    g[r][c] = v;
+  }
+  return g;
+}
+// 수정 반영한 원본 (병합 채우기 전)
+function editedGrid(sh) { return sh.edits && sh.edits.size ? applyEdits(sh.grid.map((r) => r.slice()), sh) : sh.grid; }
+
 function buildBase(sh) {
-  const { grid, merges, read } = sh;
+  const { merges, read } = sh;
+  const grid = editedGrid(sh);
   const hs = Math.min(read.headerStart, Math.max(0, grid.length - 1));
   const hn = read.headerRows;
   const g = grid.map((r) => r.slice());
@@ -263,6 +282,7 @@ function buildBase(sh) {
     if (!inHdr && !read.fillMerges) continue;
     for (let r = m.s.r; r <= m.e.r; r++) for (let c = m.s.c; c <= m.e.c; c++) if (g[r]) g[r][c] = v;
   }
+  applyEdits(g, sh); // 병합 범위 안 칸을 따로 고친 경우 고친 값 우선
   const ncol = g.reduce((a, r) => Math.max(a, r.length), 0);
   // 위쪽 머리글 줄의 빈 칸은 왼쪽 값으로 채움 (병합 없이 가운데 맞춤한 경우 대비)
   const hdr = [];
@@ -298,6 +318,7 @@ function buildBase(sh) {
   const rows = [];
   for (const r of dataIdx) {
     const row = keepCols.map((c) => (g[r][c] === undefined ? null : g[r][c]));
+    row.o = r; // 원본 줄 번호: 결과 칸 수정 시 원본 칸 찾기용
     const reason = subtotalReason(row, cols.length);
     const toggled = sh.toggled.has(r);
     let dropped = reason ? read.dropSubtotals : false;
@@ -310,7 +331,8 @@ function buildBase(sh) {
 
 // ───────────────────────── 가공 단계 ─────────────────────────
 // 부분합이 붙인 행 종류(kind)를 새 배열에도 옮김
-function keepKind(src, dst) { if (src.kind) dst.kind = src.kind; return dst; }
+// 행 표시(kind: 소계 등, o: 원본 줄 번호)를 새 행 배열로 이어받음
+function keepKind(src, dst) { if (src.kind) dst.kind = src.kind; if (src.o != null) dst.o = src.o; return dst; }
 function ci(t, name) {
   const i = t.cols.indexOf(name);
   if (i < 0) throw new Error(`'${name}' 열이 없음`);
@@ -764,10 +786,10 @@ const STEP_DEFS = {
       const name = (st.name || st.cols.join('')).trim();
       const at = Math.min(...ix);
       const val = (r) => { const s = ix.map((i) => str(r[i]).trim()).filter(Boolean).join(st.sep); return s === '' ? null : s; };
-      let cols = t.cols.slice(), rows = t.rows.map((r) => r.slice());
+      let cols = t.cols.slice(), rows = t.rows.map((r) => keepKind(r, r.slice()));
       if (st.drop) {
         const drop = new Set(ix);
-        const newRows = rows.map((r) => { const v = val(r); const out = r.filter((_, i) => !drop.has(i)); out.splice(at - [...drop].filter((i) => i < at).length, 0, v); return out; });
+        const newRows = rows.map((r) => { const v = val(r); const out = keepKind(r, r.filter((_, i) => !drop.has(i))); out.splice(at - [...drop].filter((i) => i < at).length, 0, v); return out; });
         cols = cols.filter((_, i) => !drop.has(i));
         cols.splice(at - [...drop].filter((i) => i < at).length, 0, uniqName(cols, name));
         return { cols, rows: newRows };
@@ -794,7 +816,7 @@ const STEP_DEFS = {
       const cols = base.slice(); cols.splice(at, 0, ...newNames);
       const rows = t.rows.map((r, ri) => {
         const vals = []; for (let k = 0; k < n; k++) { const v = parts[ri][k]; vals.push(v == null || v === '' ? null : csvValue(v)); }
-        const out = st.drop ? r.filter((_, k) => k !== i) : r.slice();
+        const out = keepKind(r, st.drop ? r.filter((_, k) => k !== i) : r.slice());
         out.splice(at, 0, ...vals); return out;
       });
       return { cols, rows, warn: parts.some((p) => p.length > 20) ? '20개 넘는 조각은 버림' : null };
@@ -1562,11 +1584,12 @@ function selectSheet(sn) {
 }
 
 // ───────────────────────── 화면: 표 ─────────────────────────
-function cellHtml(v) {
-  if (v == null) return '<td class="e"></td>';
-  if (typeof v === 'number') return `<td class="n">${esc(Number.isInteger(v) ? v.toLocaleString('ko-KR') : v.toLocaleString('ko-KR', { maximumFractionDigits: 10 }))}</td>`;
+function cellHtml(v, ed) {
+  const x = ed ? ' ed' : '';
+  if (v == null) return `<td class="e${x}"></td>`;
+  if (typeof v === 'number') return `<td class="n${x}">${esc(Number.isInteger(v) ? v.toLocaleString('ko-KR') : v.toLocaleString('ko-KR', { maximumFractionDigits: 10 }))}</td>`;
   const s = str(v);
-  return `<td title="${s.length > 40 ? esc(s) : ''}">${esc(s)}</td>`;
+  return `<td${x ? ` class="${x.trim()}"` : ''} title="${s.length > 40 ? esc(s) : ''}">${esc(s)}</td>`;
 }
 function colType(rows, i) {
   let n = 0, d = 0, s = 0;
@@ -1589,12 +1612,13 @@ function renderView() {
   const legend = $('legend');
   if (S.view === 'raw') {
     legend.hidden = false;
-    legend.innerHTML = '<span><i class="l-title"></i>머리글 위 (안 읽음)</span><span><i class="l-hdr"></i>머리글</span><span><i class="l-sub"></i>소계·합계 의심</span><span class="tip">줄 번호를 누르면 그 줄부터 머리글로 지정</span>';
+    legend.innerHTML = '<span><i class="l-title"></i>머리글 위 (안 읽음)</span><span><i class="l-hdr"></i>머리글</span><span><i class="l-sub"></i>소계·합계 의심</span><span><i class="l-ed"></i>고친 칸</span><span class="tip">줄 번호를 누르면 그 줄부터 머리글로 지정 · 칸 더블클릭으로 값 수정</span>';
     renderRaw(view);
   } else {
     legend.hidden = true;
     renderResult(view);
   }
+  renderEditsBar();
   paintSel();
 }
 function renderResult(view) {
@@ -1608,16 +1632,18 @@ function renderResult(view) {
   const hcss = cs.map((x, j) => wcss[j] + styleCss(x.head));
   const dcss = cs.map((x, j) => wcss[j] + styleCss(x.data));
   const nf = cs.map((x) => (x.data && x.data.numFmt) || null);
+  const eds = cur().edits && cur().edits.size ? cur().edits : null;
   let html = `<table class="grid res${xl ? ' xl' : ''}"><thead><tr><th class="rn"></th>`;
   t.cols.forEach((c, i) => { html += `<th class="fh" data-col="${i}" title="눌러서 서식 편집"${xl ? ` style="${esc(hcss[i])}"` : ''}>${esc(c)}<span class="ty">${colType(t.rows, i)}</span></th>`; });
   html += '</tr></thead><tbody>';
   for (let r = 0; r < n; r++) {
-    const kind = t.rows[r].kind;
+    const row = t.rows[r], kind = row.kind;
+    const edAt = (j) => eds && row.o != null && t.meta[j] && t.meta[j].c != null && eds.has(editKey(row.o, t.meta[j].c));
     html += `<tr${kind ? ` class="k-${kind}"` : ''}><td class="rn">${r + 1}</td>`;
-    if (!xl) { for (const v of t.rows[r]) html += cellHtml(v); }
-    else t.rows[r].forEach((v, j) => {
+    if (!xl) row.forEach((v, j) => { html += cellHtml(v, edAt(j)); });
+    else row.forEach((v, j) => {
       const s2 = fmtVal(v, nf[j]);
-      const cls = v == null ? 'e' : (typeof v === 'number' || v instanceof Date) ? 'n' : '';
+      const cls = (v == null ? 'e' : (typeof v === 'number' || v instanceof Date) ? 'n' : '') + (edAt(j) ? ' ed' : '');
       html += `<td class="${cls}" style="${esc(dcss[j])}"${s2.length > 40 ? ` title="${esc(s2)}"` : ''}>${esc(s2)}</td>`;
     });
     html += '</tr>';
@@ -1633,7 +1659,9 @@ function renderResult(view) {
 function renderRaw(view) {
   const sh = cur(); const b = S.base;
   $('shape').innerHTML = `원본 <b>${sh.grid.length.toLocaleString()}</b>줄`;
-  const g = sh.read.fillMerges ? fillAllMerges(sh.grid, sh.merges) : sh.grid;
+  const eg = editedGrid(sh);
+  const g = sh.read.fillMerges ? applyEdits(fillAllMerges(eg, sh.merges), sh) : eg;
+  const eds = sh.edits && sh.edits.size ? sh.edits : null;
   const ncol = g.reduce((a, r) => Math.max(a, r.length), 0);
   const n = Math.min(g.length, PREVIEW_ROWS);
   let html = '<table class="grid"><thead><tr><th class="rn"></th>';
@@ -1654,8 +1682,8 @@ function renderRaw(view) {
       }
     }
     html += `<tr class="${cls}"><td class="rn click" data-hdr="${r}" title="이 줄부터 머리글">${r + 1}${flag}</td>`;
-    const src = r < b.hs ? sh.grid : g; // 머리글 위 제목 줄은 병합 채우기 없이 원래대로
-    for (let c = 0; c < ncol; c++) html += cellHtml(src[r][c] === undefined ? null : src[r][c]);
+    const src = r < b.hs ? eg : g; // 머리글 위 제목 줄은 병합 채우기 없이 원래대로
+    for (let c = 0; c < ncol; c++) html += cellHtml(src[r][c] === undefined ? null : src[r][c], eds && eds.has(editKey(r, c)));
     html += '</tr>';
   }
   html += '</tbody></table>';
@@ -1799,7 +1827,7 @@ function cellPos(el) {
 function initSelection() {
   const view = $('view');
   view.addEventListener('mousedown', (e) => {
-    if (S.view !== 'result' || e.button !== 0) return;
+    if (S.view !== 'result' || e.button !== 0 || e.target.closest('td.editing')) return;
     const th = e.target.closest('th.fh');
     if (th) {
       const c = +th.dataset.col;
@@ -1849,6 +1877,129 @@ function initSelection() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !$('view').hidden) {
       e.preventDefault(); setSel({ a: [0, 0], b: [0, 0], mode: 'all' });
     } else if (e.key === 'Escape' && !$('fmtPop')) clearSel(); // 서식 창 열려 있으면 창만 닫음
+  });
+}
+
+// ───────────────────────── 칸 수정 화면 ─────────────────────────
+// 더블클릭·F2·Enter로 편집 시작. Enter·Tab·바깥 클릭 저장, Esc 취소. Ctrl+Z 되돌리기
+let editing = null; // { sheet, r, c, td, fromResult }
+function rawDisplayValue(sh, r, c) {
+  const eg = editedGrid(sh);
+  if (r < S.base.hs || !sh.read.fillMerges) return eg[r] ? eg[r][c] : null;
+  const g = applyEdits(fillAllMerges(eg, sh.merges), sh);
+  return g[r] ? g[r][c] : null;
+}
+// 결과 칸 → 원본 칸. 못 찾으면 이유 문자열
+function resultSource(ri, j) {
+  const row = S.out.rows[ri], m = S.out.meta[j];
+  if (!row) return '행 없음';
+  if (row.kind) return '소계·합계 줄은 계산된 값이라 못 고침. 원본 탭에서 원래 칸을 고쳐 줘';
+  if (row.o == null) return '집계·피벗 결과 칸은 원본 칸이 없어 못 고침. 원본 탭에서 원래 칸을 고쳐 줘';
+  if (!m || m.c == null) return '가공 단계에서 새로 만든 열이라 못 고침. 원래 열을 고쳐 줘';
+  return { r: row.o, c: m.c };
+}
+function startEdit(td) {
+  if (editing || !td || td.classList.contains('rn')) return;
+  const p = cellPos(td); if (!p || p.rn) return;
+  const sh = cur(); if (!sh) return;
+  let r, c, v;
+  if (S.view === 'result') {
+    const src = resultSource(p.r, p.c);
+    if (typeof src === 'string') { toast(src, true); return; }
+    ({ r, c } = src); v = S.out.rows[p.r][p.c];
+  } else {
+    r = p.r; c = p.c; v = rawDisplayValue(sh, r, c);
+  }
+  closeFmtPop();
+  editing = { sheet: S.sheet, r, c, td, fromResult: S.view === 'result', at: [p.r, p.c] };
+  const w = td.offsetWidth;
+  td.classList.add('editing');
+  td.textContent = '';
+  const inp = document.createElement('input');
+  inp.type = 'text'; inp.spellcheck = false; inp.value = str(v); inp.style.width = `${Math.max(w, 80)}px`;
+  td.appendChild(inp);
+  inp.focus(); inp.select();
+  let done = false;
+  const finish = (save) => { if (done) return; done = true; const text = inp.value; const ed = editing; editing = null; if (save) commitEdit(ed, text); else renderView(); };
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
+  });
+  inp.addEventListener('blur', () => finish(true));
+}
+function setEdit(sh, key, val) {
+  const [r, c] = key.split(',').map(Number);
+  const orig = sh.grid[r] ? sh.grid[r][c] : undefined;
+  // 원래 값으로 되돌리면 수정 기록 삭제
+  if (str(val) === str(orig === undefined ? null : orig)) sh.edits.delete(key); else sh.edits.set(key, val);
+}
+function commitEdit(ed, text) {
+  const sh = S.sheets[ed.sheet];
+  if (!sh) return;
+  if (!sh.edits) sh.edits = new Map();
+  const key = editKey(ed.r, ed.c);
+  const nv = csvValue(text);
+  const before = rawDisplayValue(sh, ed.r, ed.c);
+  if (str(nv) === str(before) && !ed.fromResult) { renderView(); return; }
+  S.undo.push({ sheet: ed.sheet, list: [{ key, had: sh.edits.has(key), prev: sh.edits.get(key) }] });
+  if (S.undo.length > 200) S.undo.shift();
+  setEdit(sh, key, nv);
+  refresh(false);
+  if (ed.r >= S.base.hs && ed.r < S.base.hs + S.base.hn && sh.steps.length) toast('머리글을 고쳐서 열 이름이 바뀜. 그 이름을 쓰는 단계는 다시 맞춰야 함');
+  if (!ed.fromResult) return;
+  // 결과에서 고친 경우: 가공 단계 때문에 다르게 보이면 알림
+  const t = S.out;
+  const j = t.meta.findIndex((m) => m && m.c === ed.c);
+  const ri = j < 0 ? -1 : t.rows.findIndex((row) => row.o === ed.r && !row.kind);
+  if (ri < 0) { toast('원본 칸은 고쳤지만 가공 단계(필터 등) 때문에 결과에서 빠짐'); return; }
+  if (str(t.rows[ri][j]) !== str(nv)) toast(`원본 칸은 고쳤지만 가공 단계 때문에 결과엔 "${str(t.rows[ri][j])}"로 보임`);
+  if (ri < PREVIEW_ROWS) setSel({ a: [ri, j], b: [ri, j], mode: 'cell' });
+}
+function undoEdit() {
+  const u = S.undo.pop(); if (!u) { toast('되돌릴 수정 없음'); return; }
+  const sh = S.sheets[u.sheet]; if (!sh) return;
+  for (const x of u.list.slice().reverse()) { if (x.had) sh.edits.set(x.key, x.prev); else sh.edits.delete(x.key); }
+  if (u.sheet !== S.sheet) toast(`'${u.sheet}' 시트의 수정을 되돌림`);
+  refresh(false);
+}
+function resetEdits() {
+  const sh = cur(); if (!sh || !sh.edits || !sh.edits.size) return;
+  S.undo.push({ sheet: S.sheet, list: [...sh.edits].map(([key, prev]) => ({ key, had: true, prev })) });
+  const n = sh.edits.size;
+  sh.edits.clear();
+  refresh(false);
+  toast(`고친 칸 ${n}개를 원래 값으로 되돌림 (Ctrl+Z로 취소)`);
+}
+function renderEditsBar() {
+  const bar = $('edits'); const sh = cur();
+  if (!bar) return;
+  bar.hidden = !sh;
+  if (!sh) return;
+  const n = sh.edits ? sh.edits.size : 0;
+  bar.innerHTML = n
+    ? `<span>고친 칸 <b>${n.toLocaleString()}</b>개</span><button class="btn" id="btnUndoEdit" title="Ctrl+Z">되돌리기</button><button class="btn" id="btnResetEdits">모두 원래대로</button>`
+    : '<span class="hint">칸 더블클릭으로 값 수정</span>';
+  if (n) { $('btnUndoEdit').onclick = undoEdit; $('btnResetEdits').onclick = resetEdits; }
+}
+function initEditing() {
+  const view = $('view');
+  view.addEventListener('dblclick', (e) => {
+    const td = e.target.closest('tbody td'); if (!td || td.classList.contains('editing')) return;
+    e.preventDefault();
+    startEdit(td);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (!S.wb || editing) return;
+    const ae = document.activeElement;
+    if (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return;
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && S.undo.length) { e.preventDefault(); undoEdit(); return; }
+    if ((e.key === 'F2' || e.key === 'Enter') && S.view === 'result' && S.sel && S.sel.mode === 'cell') {
+      const [r, c] = S.sel.a; const [r2, c2] = S.sel.b;
+      if (r !== r2 || c !== c2) return;
+      const tr = $('view').querySelector('tbody').rows[r]; if (!tr) return;
+      e.preventDefault();
+      startEdit(tr.cells[c + 1]);
+    }
   });
 }
 
@@ -2236,10 +2387,11 @@ function migrateOldStore() {
   } catch (e) { /* 무시 */ }
 }
 
-// ───────────────────────── 새로고침 복원 (같은 탭 한정) ─────────────────────────
+// ───────────────────────── 작업 복원 ─────────────────────────
 // 파일 내용과 작업 상태를 이 PC 브라우저의 IndexedDB에 저장. 서버 전송 없음.
-// 탭마다 sessionStorage 토큰을 두고, 토큰이 같을 때(새로고침)만 복원.
-// 열려 있는 탭은 30초마다 표시를 갱신하고, 2분 넘게 갱신 없는 저장분(닫힌 탭)은 지움.
+// 탭마다 sessionStorage 토큰. 같은 탭(새로고침)이면 바로 복원.
+// 새 탭이면 닫힌 탭의 마지막 작업 하나를 '이어서 하기'로 제안. 열린 탭은 30초마다 alive 갱신.
+// 닫힌 탭 저장분은 가장 최근 것 하나만 남기고 정리. '닫기'·'새로 시작'으로 삭제.
 const SESS_DB = 'data-shaper-session';
 const ALIVE_MS = 30000, STALE_MS = 120000;
 let sessToken = null, sessSaveTimer = null;
@@ -2269,7 +2421,7 @@ const idbAll = (store) => idbDo(store, 'readonly', (s) => s.getAllKeys());
 function sessionState() {
   const sheets = {};
   for (const [sn, sh] of Object.entries(S.sheets)) {
-    sheets[sn] = { read: sh.read, steps: sh.steps.map(({ _scroll, ...rest }) => rest), toggled: [...sh.toggled], fmt: sh.fmt || { cols: {}, head: {} } };
+    sheets[sn] = { read: sh.read, steps: sh.steps.map(({ _scroll, ...rest }) => rest), toggled: [...sh.toggled], fmt: sh.fmt || { cols: {}, head: {} }, edits: sh.edits ? [...sh.edits] : [] };
   }
   return {
     alive: Date.now(), fileName: S.fileName, sheet: S.sheet, view: S.view, fmtView: S.fmtView, sheets,
@@ -2289,32 +2441,104 @@ async function clearSession() {
   if (!sessToken) return;
   try { await idbDel('files', sessToken); await idbDel('states', sessToken); } catch (e) { /* 무시 */ }
 }
-// 닫힌 탭이 남긴 저장분 정리
+// 지금 열려 있는 다른 탭 토큰 묻기 (BroadcastChannel, 이 PC 브라우저 안에서만)
+let sessChan = null;
+function liveTokens(wait = 250) {
+  return new Promise((res) => {
+    if (!sessChan) { res(null); return; }
+    const got = new Set();
+    const on = (e) => { if (e.data && e.data.t === 'here') got.add(e.data.k); };
+    sessChan.addEventListener('message', on);
+    sessChan.postMessage({ t: 'who' });
+    setTimeout(() => { sessChan.removeEventListener('message', on); res(got); }, wait);
+  });
+}
+// 닫힌 탭이 남긴 저장분 정리: 가장 최근 것 하나만 남기고 그 키를 돌려줌
 async function sweepSessions() {
+  let keep = null;
   try {
-    const keys = await idbAll('states');
-    for (const k of keys) {
+    const live = await liveTokens();
+    const closed = [];
+    for (const k of await idbAll('states')) {
       if (k === sessToken) continue;
       const st = await idbGet('states', k);
-      if (!st || Date.now() - (st.alive || 0) > STALE_MS) { await idbDel('states', k); await idbDel('files', k); }
+      if (!st) continue;
+      const gone = live ? !live.has(k) : (st.closed || Date.now() - (st.alive || 0) > STALE_MS);
+      if (gone) closed.push([k, st.alive || 0]);
     }
+    closed.sort((a, b) => b[1] - a[1]);
+    for (const [k] of closed.slice(1)) { await idbDel('states', k); await idbDel('files', k); }
+    if (closed.length && await idbGet('files', closed[0][0])) keep = closed[0][0];
     // 상태 없이 파일만 남은 것도 정리
     for (const k of await idbAll('files')) {
       if (k !== sessToken && !(await idbGet('states', k))) await idbDel('files', k);
     }
   } catch (e) { /* 무시 */ }
+  return keep;
+}
+function flushSession(closing) {
+  if (!sessToken || !S.wb) return;
+  clearTimeout(sessSaveTimer);
+  idbPut('states', sessToken, { ...sessionState(), closed: !!closing }).catch(() => {});
+}
+function agoText(t) {
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 1) return '방금 전';
+  if (m < 60) return `${m}분 전`;
+  const hh = Math.round(m / 60);
+  if (hh < 24) return `${hh}시간 전`;
+  return `${Math.round(hh / 24)}일 전`;
+}
+// 새 탭: 이전 작업 이어서 하기 제안
+function offerResume(key, st) {
+  const box = $('resume');
+  const sheets = Object.values(st.sheets || {});
+  const steps = sheets.reduce((a, x) => a + ((x.steps || []).length), 0);
+  box.textContent = '';
+  box.append(
+    h('div', { class: 'resume-t' }, '이전 작업'),
+    h('div', { class: 'resume-f' }, st.fileName || '(이름 없음)'),
+    h('div', { class: 'resume-m' }, [st.sheet && Object.keys(st.sheets || {}).length > 1 ? `시트 ${st.sheet}` : '', `가공 단계 ${steps}개`, agoText(st.alive || 0)].filter(Boolean).join(' · ')),
+    h('div', { class: 'resume-a' },
+      h('button', { class: 'btn primary', id: 'btnResume', onclick: async () => {
+        box.hidden = true;
+        // 이 탭 것으로 옮김
+        try {
+          const f = await idbGet('files', key);
+          await idbPut('files', sessToken, f); await idbPut('states', sessToken, { ...st, closed: false });
+          await idbDel('files', key); await idbDel('states', key);
+        } catch (e) { toast('이전 작업을 불러오지 못함', true); return; }
+        await restoreFrom(sessToken, '이전 작업 이어서 열기');
+      } }, '이어서 하기'),
+      h('button', { class: 'btn ghost', id: 'btnDiscard', onclick: async () => {
+        box.hidden = true;
+        try { await idbDel('files', key); await idbDel('states', key); } catch (e) { /* 무시 */ }
+      } }, '지우고 새로 시작')));
+  box.hidden = false;
 }
 async function initSession() {
   try {
     sessToken = sessionStorage.getItem('data-shaper-tab');
     if (!sessToken) { sessToken = `${Date.now()}-${Math.random().toString(36).slice(2)}`; sessionStorage.setItem('data-shaper-tab', sessToken); }
   } catch (e) { sessToken = null; return; }
-  await sweepSessions();
+  try {
+    sessChan = new BroadcastChannel('data-shaper-session');
+    sessChan.onmessage = (e) => { if (e.data && e.data.t === 'who') sessChan.postMessage({ t: 'here', k: sessToken }); };
+  } catch (e) { sessChan = null; }
+  const prev = await sweepSessions();
   setInterval(() => { if (S.wb) idbPut('states', sessToken, sessionState()).catch(() => {}); }, ALIVE_MS);
+  // 페이지 떠날 때 마지막 상태 바로 저장
+  window.addEventListener('pagehide', () => flushSession(true));
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSession(); });
+  if (await restoreFrom(sessToken, '새로고침 전 화면 복원')) return;
+  if (prev) { try { const st = await idbGet('states', prev); if (st) offerResume(prev, st); } catch (e) { /* 무시 */ } }
+}
+async function restoreFrom(key, msg) {
   let f, st;
-  try { f = await idbGet('files', sessToken); st = await idbGet('states', sessToken); } catch (e) { return; }
-  if (!f || !st) return;
+  try { f = await idbGet('files', key); st = await idbGet('states', key); } catch (e) { return false; }
+  if (!f || !st) return false;
   await openFile(new File([f.buf], f.name), { restore: true });
+  if (!S.wb) return false;
   if (!S.wb) return;
   for (const [sn, x] of Object.entries(st.sheets || {})) {
     const sh = S.sheets[sn]; if (!sh) continue;
@@ -2322,6 +2546,7 @@ async function initSession() {
     sh.steps = (x.steps || []).filter((s) => STEP_DEFS[s.type]);
     sh.toggled = new Set(x.toggled || []);
     sh.fmt = x.fmt && x.fmt.cols ? x.fmt : { cols: {}, head: {} };
+    sh.edits = new Map(Array.isArray(x.edits) ? x.edits : []);
   }
   if (st.sheet && S.sheets[st.sheet]) S.sheet = st.sheet;
   S.view = st.view || 'result';
@@ -2330,7 +2555,8 @@ async function initSession() {
   $('ruleName').value = st.ruleName || '';
   renderFile(); renderRead(); refresh(true); renderRules();
   if (st.outName) $('outName').value = st.outName;
-  toast('새로고침 전 화면 복원');
+  toast(msg);
+  return true;
 }
 function closeFile() {
   clearSession();
@@ -2346,16 +2572,17 @@ function closeFile() {
 // ───────────────────────── 파일 열기 ─────────────────────────
 async function openFile(file, opt = {}) {
   if (!file) return;
+  if ($('resume')) $('resume').hidden = true;
   try {
     const { wb, csv } = await readWorkbook(file);
     if (!opt.restore) await saveSessionFile(file.name, await file.arrayBuffer());
     const xwb = csv ? null : await loadStyles(file);
-    S.fileName = file.name; S.wb = wb; S.isCsv = csv; S.sheets = {}; S.hasStyles = !!xwb;
+    S.fileName = file.name; S.wb = wb; S.isCsv = csv; S.sheets = {}; S.hasStyles = !!xwb; S.undo = [];
     let first = null;
     for (const sn of wb.SheetNames) {
       const { grid, merges } = sheetToGrid(wb.Sheets[sn]);
       const d = detectHeader(grid, merges);
-      S.sheets[sn] = { grid, merges, xws: xwb ? xwb.getWorksheet(sn) : null, toggled: new Set(), steps: [], fmt: { cols: {}, head: {} }, read: { headerStart: d.headerStart, headerRows: d.headerRows, fillMerges: true, dropSubtotals: true } };
+      S.sheets[sn] = { grid, merges, xws: xwb ? xwb.getWorksheet(sn) : null, toggled: new Set(), edits: new Map(), steps: [], fmt: { cols: {}, head: {} }, read: { headerStart: d.headerStart, headerRows: d.headerRows, fillMerges: true, dropSubtotals: true } };
       if (!first && grid.length) first = sn;
     }
     S.sheet = first || wb.SheetNames[0];
@@ -2390,6 +2617,7 @@ function bind() {
   $('btnAdd').onclick = () => { const m = $('addMenu'); m.hidden = !m.hidden; };
   $('btnDown').onclick = doDownload;
   initSelection();
+  initEditing();
   document.querySelectorAll('.tab').forEach((b) => { b.onclick = () => { S.view = b.dataset.view; closeFmtPop(); renderView(); saveSession(); }; });
   $('fmtView').onchange = (e) => { S.fmtView = e.target.checked; renderView(); saveSession(); };
   ['outFmt', 'outName', 'ruleName'].forEach((id) => $(id).addEventListener('input', saveSession));
