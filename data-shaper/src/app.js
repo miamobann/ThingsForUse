@@ -113,11 +113,12 @@ function decodeText(buf) {
   try { return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^﻿/, ''); }
   catch (e) { return new TextDecoder('euc-kr').decode(buf); }
 }
-function parseCsv(text) {
-  // 구분자 추정: 첫 몇 줄에서 쉼표·탭·세미콜론 중 가장 많은 것
-  const head = text.slice(0, 5000);
-  const cand = [',', '\t', ';'];
-  const sep = cand.map((c) => [c, head.split(c).length]).sort((a, b) => b[1] - a[1])[0][0];
+function parseCsv(text, sep) {
+  // 구분자 추정: 첫 몇 줄에서 쉼표·탭·세미콜론 중 가장 많은 것 (붙여넣기는 탭 고정)
+  if (!sep) {
+    const head = text.slice(0, 5000);
+    sep = [',', '\t', ';'].map((c) => [c, head.split(c).length]).sort((a, b) => b[1] - a[1])[0][0];
+  }
   const rows = []; let row = [], cell = '', q = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -142,6 +143,8 @@ function csvValue(s) {
   // 앞자리 0 있는 코드(001234)는 글자 그대로 유지
   if (/^-?(0|[1-9]\d{0,2}(,\d{3})+|[1-9]\d*)(\.\d+)?$/.test(t)) return parseFloat(t.replace(/,/g, ''));
   if (/^\d{4}[-./]\d{1,2}[-./]\d{1,2}(\s+\d{1,2}:\d{2}(:\d{2})?)?$/.test(t)) { const d = toDate(t); if (d) return d; }
+  // 한국어 엑셀 날짜 표시형 (2026. 12. 1.)
+  if (/^\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?$/.test(t)) { const d = toDate(t.replace(/\.$/, '')); if (d) return d; }
   return s;
 }
 function cellValue(c) {
@@ -191,10 +194,14 @@ function sheetToGrid(ws) {
 }
 async function readWorkbook(file) {
   const buf = await file.arrayBuffer();
-  const csv = /\.(csv|txt)$/i.test(file.name);
+  const tsv = /\.tsv$/i.test(file.name);
+  const csv = tsv || /\.(csv|txt)$/i.test(file.name);
   let wb;
   // CSV는 직접 파싱 (라이브러리 자동 변환이 앞자리 0·날짜를 바꿔버림)
-  if (csv) wb = { SheetNames: ['CSV'], Sheets: { CSV: { csvRows: parseCsv(decodeText(buf)) } } };
+  if (csv) {
+    const sn = tsv ? (file.name.startsWith(PASTE_PREFIX) ? '붙여넣기' : 'TSV') : 'CSV';
+    wb = { SheetNames: [sn], Sheets: { [sn]: { csvRows: parseCsv(decodeText(buf), tsv ? '\t' : undefined) } } };
+  }
   else wb = XLSX.read(buf, { type: 'array', cellNF: true, cellDates: false });
   return { wb, csv };
 }
@@ -1542,6 +1549,7 @@ function renderFile() {
   fi.classList.toggle('muted', !S.wb);
   if (!S.wb) { fi.textContent = '파일을 올리면 여기에 표시'; return; }
   fi.append(h('span', { class: 'fname' }, S.fileName), h('button', { class: 'link re', onclick: () => $('fileIn').click() }, '다른 파일'),
+    h('button', { class: 'link re', title: '엑셀 등에서 표를 복사한 뒤 화면에서 Ctrl+V', onclick: () => toast('엑셀에서 표를 복사한 뒤 이 화면에서 Ctrl+V · 지금 작업은 닫힘') }, '붙여넣기'),
     h('button', { class: 'link re', title: '파일을 닫고 브라우저에 저장된 작업도 지움', onclick: closeFile }, '닫기'));
   const sl = $('sheetList'); sl.textContent = '';
   if (S.isCsv) return;
@@ -2595,11 +2603,42 @@ async function openFile(file, opt = {}) {
     renderFile(); renderRead(); refresh(true); updateOutName(); renderRules();
     if (opt.restore) return;
     const n = readLib().filter((r) => r.sheet === S.sheet).length;
-    toast(`${file.name} 읽음 · 시트 ${wb.SheetNames.length}개${n ? ` · 이 시트용 저장 규칙 ${n}개 있음` : ''}`);
+    if (opt.pasted) {
+      const g = S.sheets[S.sheet].grid;
+      toast(`붙여넣은 표 읽음 · ${g.length.toLocaleString()}줄 × ${(g[0] || []).length}열${n ? ` · 이 시트용 저장 규칙 ${n}개 있음` : ''}`);
+    } else toast(`${file.name} 읽음 · 시트 ${wb.SheetNames.length}개${n ? ` · 이 시트용 저장 규칙 ${n}개 있음` : ''}`);
   } catch (e) {
     console.error(e);
     toast(`파일을 읽지 못함: ${e.message || e}`, true);
   }
+}
+
+// ───────────────────────── 붙여넣기로 열기 ─────────────────────────
+// 엑셀·구글 시트에서 복사한 표는 클립보드에 탭 구분 텍스트로 들어옴.
+// 붙여넣은 내용은 .tsv 파일로 만들어 파일 열기와 같은 길로 보냄 (작업 복원·규칙도 그대로)
+const PASTE_PREFIX = '붙여넣기_';
+function pasteFileName() {
+  const d = new Date();
+  return `${PASTE_PREFIX}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.tsv`;
+}
+function pastedTable(text) {
+  text = text.replace(/^\uFEFF/, '');
+  if (!text.trim()) return null;
+  // 탭도 줄바꿈도 없으면 표가 아니라 글자 하나로 봄
+  if (!text.includes('\t') && !/[\r\n]./.test(text.replace(/[\r\n]+$/, ''))) return null;
+  return text;
+}
+function onPaste(e) {
+  if (editing) return;
+  const ae = document.activeElement;
+  if (ae && (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable)) return;
+  const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+  const t = pastedTable(text || '');
+  if (!t) { if (!S.wb) toast('붙여넣은 내용이 표가 아님 · 엑셀에서 두 칸 이상 골라 복사', true); return; }
+  e.preventDefault();
+  const rows = t.replace(/[\r\n]+$/, '').split(/\r\n|\n|\r/).length;
+  if (S.wb && !confirm(`붙여넣은 표(약 ${rows.toLocaleString()}줄)로 새로 열까?\n지금 열린 "${S.fileName}" 작업은 닫힘 (저장한 규칙은 남음)`)) return;
+  openFile(new File([t], pasteFileName(), { type: 'text/tab-separated-values' }), { pasted: true });
 }
 
 // ───────────────────────── 이벤트 연결 ─────────────────────────
@@ -2666,6 +2705,7 @@ function bind() {
     if (/\.json$/i.test(f.name)) { importRules(f); return; }
     openFile(f);
   });
+  document.addEventListener('paste', onPaste);
   renderAddMenu();
   migrateOldStore();
 }
