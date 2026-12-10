@@ -113,11 +113,12 @@ function decodeText(buf) {
   try { return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^﻿/, ''); }
   catch (e) { return new TextDecoder('euc-kr').decode(buf); }
 }
-function parseCsv(text) {
-  // 구분자 추정: 첫 몇 줄에서 쉼표·탭·세미콜론 중 가장 많은 것
-  const head = text.slice(0, 5000);
-  const cand = [',', '\t', ';'];
-  const sep = cand.map((c) => [c, head.split(c).length]).sort((a, b) => b[1] - a[1])[0][0];
+function parseCsv(text, sep) {
+  // 구분자 추정: 첫 몇 줄에서 쉼표·탭·세미콜론 중 가장 많은 것 (붙여넣기는 탭 고정)
+  if (!sep) {
+    const head = text.slice(0, 5000);
+    sep = [',', '\t', ';'].map((c) => [c, head.split(c).length]).sort((a, b) => b[1] - a[1])[0][0];
+  }
   const rows = []; let row = [], cell = '', q = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -142,6 +143,8 @@ function csvValue(s) {
   // 앞자리 0 있는 코드(001234)는 글자 그대로 유지
   if (/^-?(0|[1-9]\d{0,2}(,\d{3})+|[1-9]\d*)(\.\d+)?$/.test(t)) return parseFloat(t.replace(/,/g, ''));
   if (/^\d{4}[-./]\d{1,2}[-./]\d{1,2}(\s+\d{1,2}:\d{2}(:\d{2})?)?$/.test(t)) { const d = toDate(t); if (d) return d; }
+  // 한국어 엑셀 날짜 표시형 (2026. 12. 1.)
+  if (/^\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?$/.test(t)) { const d = toDate(t.replace(/\.$/, '')); if (d) return d; }
   return s;
 }
 function cellValue(c) {
@@ -191,10 +194,14 @@ function sheetToGrid(ws) {
 }
 async function readWorkbook(file) {
   const buf = await file.arrayBuffer();
-  const csv = /\.(csv|txt)$/i.test(file.name);
+  const tsv = /\.tsv$/i.test(file.name);
+  const csv = tsv || /\.(csv|txt)$/i.test(file.name);
   let wb;
   // CSV는 직접 파싱 (라이브러리 자동 변환이 앞자리 0·날짜를 바꿔버림)
-  if (csv) wb = { SheetNames: ['CSV'], Sheets: { CSV: { csvRows: parseCsv(decodeText(buf)) } } };
+  if (csv) {
+    const sn = tsv ? (file.name.startsWith(PASTE_PREFIX) ? '붙여넣기' : 'TSV') : 'CSV';
+    wb = { SheetNames: [sn], Sheets: { [sn]: { csvRows: parseCsv(decodeText(buf), tsv ? '\t' : undefined) } } };
+  }
   else wb = XLSX.read(buf, { type: 'array', cellNF: true, cellDates: false });
   return { wb, csv };
 }
@@ -335,7 +342,7 @@ function buildBase(sh) {
 function keepKind(src, dst) { if (src.kind) dst.kind = src.kind; if (src.o != null) dst.o = src.o; return dst; }
 function ci(t, name) {
   const i = t.cols.indexOf(name);
-  if (i < 0) throw new Error(`'${name}' 열이 없음`);
+  if (i < 0) throw new Error(`'${name}' 열이 없습니다`);
   return i;
 }
 function uniqName(cols, name) {
@@ -419,7 +426,7 @@ function parseExpr(src) {
   while (i < src.length) {
     const ch = src[i];
     if (/\s/.test(ch)) { i++; continue; }
-    if (ch === '[') { const j = src.indexOf(']', i); if (j < 0) throw new Error('] 가 빠짐'); toks.push({ t: 'col', v: src.slice(i + 1, j).trim() }); i = j + 1; continue; }
+    if (ch === '[') { const j = src.indexOf(']', i); if (j < 0) throw new Error('] 가 빠졌습니다'); toks.push({ t: 'col', v: src.slice(i + 1, j).trim() }); i = j + 1; continue; }
     if (ch === '"' || ch === '“' || ch === '”') {
       // "" 는 따옴표 하나
       let s = '', j = i + 1, ok = false;
@@ -428,20 +435,20 @@ function parseExpr(src) {
         if (c === '"' || c === '”' || c === '“') { if (src[j + 1] === '"') { s += '"'; j += 2; continue; } ok = true; j++; break; }
         s += c; j++;
       }
-      if (!ok) throw new Error('따옴표(")가 안 닫힘');
+      if (!ok) throw new Error('따옴표(")가 닫히지 않았습니다');
       toks.push({ t: 'str', v: s }); i = j; continue;
     }
-    if (/[\d.]/.test(ch)) { const m = src.slice(i).match(/^\d*\.?\d+(e[-+]?\d+)?/i); if (!m) throw new Error(`숫자 형식이 이상함: ${src.slice(i, i + 5)}`); toks.push({ t: 'num', v: parseFloat(m[0]) }); i += m[0].length; continue; }
+    if (/[\d.]/.test(ch)) { const m = src.slice(i).match(/^\d*\.?\d+(e[-+]?\d+)?/i); if (!m) throw new Error(`숫자 형식이 올바르지 않습니다: ${src.slice(i, i + 5)}`); toks.push({ t: 'num', v: parseFloat(m[0]) }); i += m[0].length; continue; }
     if (/[A-Za-z]/.test(ch)) { const m = src.slice(i).match(/^[A-Za-z][A-Za-z0-9]*/); toks.push({ t: 'fn', v: m[0].toUpperCase() }); i += m[0].length; continue; }
     const two = src.slice(i, i + 2);
     if (two === '<>' || two === '<=' || two === '>=' || two === '!=') { toks.push({ t: 'cmp', v: two === '!=' ? '<>' : two }); i += 2; continue; }
     if (ch === '<' || ch === '>' || ch === '=') { toks.push({ t: 'cmp', v: ch }); i++; continue; }
     if ('+-*/(),&'.includes(ch)) { toks.push({ t: ch }); i++; continue; }
     if (ch === ';') { toks.push({ t: ',' }); i++; continue; }
-    throw new Error(`알 수 없는 글자: ${ch}`);
+    throw new Error(`알 수 없는 글자입니다: ${ch}`);
   }
   let p = 0;
-  const peek = () => toks[p], eat = (t) => { if (!toks[p] || toks[p].t !== t) throw new Error(`'${t}' 가 필요함`); return toks[p++]; };
+  const peek = () => toks[p], eat = (t) => { if (!toks[p] || toks[p].t !== t) throw new Error(`'${t}' 가 필요합니다`); return toks[p++]; };
   function cmp() { let n = cat(); while (peek() && peek().t === 'cmp') { const o = toks[p++].v; n = { o: 'cmp', v: o, a: n, b: cat() }; } return n; }
   function cat() { let n = expr(); while (peek() && peek().t === '&') { p++; n = { o: '&', a: n, b: expr() }; } return n; }
   function expr() { let n = term(); while (peek() && (peek().t === '+' || peek().t === '-')) { const o = toks[p++].t; n = { o, a: n, b: term() }; } return n; }
@@ -449,7 +456,7 @@ function parseExpr(src) {
   function unary() { if (peek() && peek().t === '-') { p++; return { o: 'neg', a: unary() }; } if (peek() && peek().t === '+') { p++; return unary(); } return atom(); }
   function atom() {
     const t = peek();
-    if (!t) throw new Error('식이 덜 끝남');
+    if (!t) throw new Error('식이 끝나지 않았습니다');
     if (t.t === 'num') { p++; return { o: 'num', v: t.v }; }
     if (t.t === 'str') { p++; return { o: 'str', v: t.v }; }
     if (t.t === 'col') { p++; return { o: 'col', v: t.v }; }
@@ -458,18 +465,18 @@ function parseExpr(src) {
       p++;
       if ((t.v === 'TRUE' || t.v === 'FALSE') && !(peek() && peek().t === '(')) return { o: 'bool', v: t.v === 'TRUE' };
       const def = FORMULA_FNS[t.v];
-      if (!def) throw new Error(`없는 함수: ${t.v}`);
+      if (!def) throw new Error(`없는 함수입니다: ${t.v}`);
       eat('('); const args = [];
       if (!(peek() && peek().t === ')')) { args.push(cmp()); while (peek() && peek().t === ',') { p++; args.push(cmp()); } }
       eat(')');
-      if (args.length < def[0] || args.length > def[1]) throw new Error(`${t.v} 는 값 ${def[0] === def[1] ? def[0] : `${def[0]}~${def[1]}`}개가 필요함`);
+      if (args.length < def[0] || args.length > def[1]) throw new Error(`${t.v} 는 값 ${def[0] === def[1] ? def[0] : `${def[0]}~${def[1]}`}개가 필요합니다`);
       return { o: 'fn', v: t.v, args };
     }
-    throw new Error('식 형식이 이상함');
+    throw new Error('식 형식이 올바르지 않습니다');
   }
-  if (!toks.length) throw new Error('식이 비어 있음');
+  if (!toks.length) throw new Error('식이 비어 있습니다');
   const tree = cmp();
-  if (p < toks.length) throw new Error('식 뒤에 남은 글자가 있음');
+  if (p < toks.length) throw new Error('식 뒤에 남은 글자가 있습니다');
   return tree;
 }
 function exprCols(n, out = []) {
@@ -485,7 +492,7 @@ function cNum(v) {
   if (isEmpty(v)) return 0;
   if (typeof v === 'boolean') return v ? 1 : 0;
   const n = toNum(v);
-  if (n == null) throw new CalcErr('숫자가 아님');
+  if (n == null) throw new CalcErr('숫자가 아닙니다');
   return n;
 }
 function cStr(v) { return v == null ? '' : str(v); }
@@ -496,9 +503,9 @@ function cBool(v) {
   const s = String(v).trim().toUpperCase();
   if (s === 'TRUE') return true; if (s === 'FALSE') return false;
   const n = toNum(v); if (n != null) return n !== 0;
-  throw new CalcErr('참/거짓이 아님');
+  throw new CalcErr('참/거짓이 아닙니다');
 }
-function cDate(v) { const d = toDate(v); if (!d) throw new CalcErr('날짜가 아님'); return d; }
+function cDate(v) { const d = toDate(v); if (!d) throw new CalcErr('날짜가 아닙니다'); return d; }
 function cCmp(a, b, o) {
   let c;
   const ea = isEmpty(a), eb = isEmpty(b);
@@ -552,7 +559,7 @@ function fmtText(v, f) {
 const RE_CACHE = new Map();
 function cRegex(p) {
   if (!RE_CACHE.has(p)) { try { RE_CACHE.set(p, new RegExp(p)); } catch (e) { RE_CACHE.set(p, null); } }
-  const re = RE_CACHE.get(p); if (!re) throw new CalcErr('정규식이 잘못됨'); return re;
+  const re = RE_CACHE.get(p); if (!re) throw new CalcErr('정규식이 잘못되었습니다'); return re;
 }
 
 function evalExpr(n, get) {
@@ -566,7 +573,7 @@ function evalExpr(n, get) {
     default: {
       const a = cNum(evalExpr(n.a, get)), b = cNum(evalExpr(n.b, get));
       if (n.o === '+') return a + b; if (n.o === '-') return a - b; if (n.o === '*') return a * b;
-      if (b === 0) throw new CalcErr('0으로 나눔');
+      if (b === 0) throw new CalcErr('0으로 나눌 수 없습니다');
       return a / b;
     }
   }
@@ -582,11 +589,11 @@ function evalFn(fn, args, get) {
   }
   const v = args.map((x) => evalExpr(x, get));
   const s0 = () => cStr(v[0]);
-  const cnt = (k, d) => { if (v[k] == null) return d; const x = Math.trunc(cNum(v[k])); if (x < 0) throw new CalcErr('글자 수는 0 이상'); return x; };
+  const cnt = (k, d) => { if (v[k] == null) return d; const x = Math.trunc(cNum(v[k])); if (x < 0) throw new CalcErr('글자 수는 0 이상이어야 합니다'); return x; };
   switch (fn) {
     case 'LEFT': return [...s0()].slice(0, cnt(1, 1)).join('');
     case 'RIGHT': { const a = [...s0()]; const k = cnt(1, 1); return k ? a.slice(-k).join('') : ''; }
-    case 'MID': { const st = Math.trunc(cNum(v[1])); if (st < 1) throw new CalcErr('시작 위치는 1부터'); return [...s0()].slice(st - 1, st - 1 + cnt(2, 0)).join(''); }
+    case 'MID': { const st = Math.trunc(cNum(v[1])); if (st < 1) throw new CalcErr('시작 위치는 1부터입니다'); return [...s0()].slice(st - 1, st - 1 + cnt(2, 0)).join(''); }
     case 'LEN': return [...s0()].length;
     case 'TRIM': return s0().replace(/[\s ]+/g, ' ').trim();
     case 'SUBSTITUTE': { const o = cStr(v[1]); return o ? s0().split(o).join(cStr(v[2])) : s0(); }
@@ -594,12 +601,12 @@ function evalFn(fn, args, get) {
     case 'LOWER': return s0().toLowerCase();
     case 'TEXTBEFORE': case 'TEXTAFTER': {
       const s = s0(), d = cStr(v[1]); const k = s.indexOf(d);
-      if (!d || k < 0) throw new CalcErr(`"${d}" 가 없음`);
+      if (!d || k < 0) throw new CalcErr(`"${d}" 가 없습니다`);
       return fn === 'TEXTBEFORE' ? s.slice(0, k) : s.slice(k + d.length);
     }
     case 'DIGITS': return s0().replace(/\D/g, '');
-    case 'REGEXEXTRACT': { const m = s0().match(cRegex(cStr(v[1]))); if (!m) throw new CalcErr('맞는 부분 없음'); return m[0]; }
-    case 'VALUE': { if (typeof v[0] === 'number') return v[0]; const x = toNum(v[0]); if (x == null) throw new CalcErr('숫자가 아님'); return x; }
+    case 'REGEXEXTRACT': { const m = s0().match(cRegex(cStr(v[1]))); if (!m) throw new CalcErr('맞는 부분이 없습니다'); return m[0]; }
+    case 'VALUE': { if (typeof v[0] === 'number') return v[0]; const x = toNum(v[0]); if (x == null) throw new CalcErr('숫자가 아닙니다'); return x; }
     case 'ROUND': return roundBy(cNum(v[0]), v[1] == null ? 0 : Math.trunc(cNum(v[1])), 'half');
     case 'ROUNDUP': return roundBy(cNum(v[0]), v[1] == null ? 0 : Math.trunc(cNum(v[1])), 'up');
     case 'ROUNDDOWN': return roundBy(cNum(v[0]), v[1] == null ? 0 : Math.trunc(cNum(v[1])), 'down');
@@ -609,14 +616,14 @@ function evalFn(fn, args, get) {
     case 'MONTH': return cDate(v[0]).getMonth() + 1;
     case 'DAY': return cDate(v[0]).getDate();
     case 'TEXT': return fmtText(v[0], cStr(v[1]));
-    default: throw new Error(`없는 함수: ${fn}`);
+    default: throw new Error(`없는 함수입니다: ${fn}`);
   }
 }
 // 한 줄 계산. 실패하면 { err }
 function calcRow(tree, get) {
   try {
     let v = evalExpr(tree, get);
-    if (typeof v === 'number') { if (!Number.isFinite(v)) return { err: '숫자 범위 벗어남' }; v = +v.toPrecision(15); }
+    if (typeof v === 'number') { if (!Number.isFinite(v)) return { err: '숫자 범위를 벗어났습니다' }; v = +v.toPrecision(15); }
     return { v: v === '' ? null : v };
   } catch (e) {
     if (e instanceof CalcErr) return { err: e.message };
@@ -684,7 +691,7 @@ const STEP_DEFS = {
       const names = [];
       items.forEach((x) => names.push(uniqName(names, (x.name || x.src).trim() || x.src)));
       const missing = st.items.filter((x) => x.keep && !t.cols.includes(x.src)).map((x) => x.src);
-      return { cols: names, meta: idx.map((i) => t.meta[i]), rows: t.rows.map((r) => keepKind(r, idx.map((i) => r[i]))), warn: missing.length ? `원본에 없는 열: ${missing.join(', ')}` : null };
+      return { cols: names, meta: idx.map((i) => t.meta[i]), rows: t.rows.map((r) => keepKind(r, idx.map((i) => r[i]))), warn: missing.length ? `원본에 없는 열입니다: ${missing.join(', ')}` : null };
     },
     summary: (st) => { const k = st.items.filter((x) => x.keep); const rn = k.filter((x) => x.name && x.name !== x.src).length; return `${k.length}개 열${rn ? ` · 이름 ${rn}개 변경` : ''}`; },
   },
@@ -769,7 +776,7 @@ const STEP_DEFS = {
           }
         }
       }
-      return { cols: t.cols, rows, warn: fails ? `바꾸지 못한 값 ${fails.toLocaleString()}개 (그대로 둠)` : null };
+      return { cols: t.cols, rows, warn: fails ? `바꾸지 못한 값 ${fails.toLocaleString()}개 (원래 값 유지)` : null };
     },
     summary: (st) => {
       const a = VAL_ACTIONS.find((x) => x[0] === st.action)[1];
@@ -805,7 +812,7 @@ const STEP_DEFS = {
     apply(t, st) {
       if (!st.col) return t;
       const i = ci(t, st.col);
-      if (st.sep === '') throw new Error('구분자를 넣어야 함');
+      if (st.sep === '') throw new Error('구분자를 입력해 주십시오');
       const parts = t.rows.map((r) => (isEmpty(r[i]) ? [] : str(r[i]).split(st.sep).map((s) => s.trim())));
       const n = Math.min(20, Math.max(1, ...parts.map((p) => p.length)));
       const given = st.names.split(',').map((s) => s.trim()).filter(Boolean);
@@ -819,7 +826,7 @@ const STEP_DEFS = {
         const out = keepKind(r, st.drop ? r.filter((_, k) => k !== i) : r.slice());
         out.splice(at, 0, ...vals); return out;
       });
-      return { cols, rows, warn: parts.some((p) => p.length > 20) ? '20개 넘는 조각은 버림' : null };
+      return { cols, rows, warn: parts.some((p) => p.length > 20) ? '20개를 넘는 조각은 제외했습니다' : null };
     },
     summary: (st) => st.col ? `${st.col} 을 "${st.sep}" 기준으로` : '열 선택 필요',
   },
@@ -844,7 +851,7 @@ const STEP_DEFS = {
       });
       CALC_PV.set(st, pv);
       const top = [...why].sort((x, y) => y[1] - x[1])[0];
-      const warn = bad ? `계산 실패 ${bad.toLocaleString()}줄 (빈 칸으로 둠) · 주된 이유: ${top[0]}` : null;
+      const warn = bad ? `계산 실패 ${bad.toLocaleString()}줄 (빈 칸 처리) · 주된 이유: ${top[0]}` : null;
       if (tj >= 0) return { cols: t.cols, meta: t.meta, rows, warn };
       return { cols: [...t.cols, uniqName(t.cols, (st.name || '계산').trim())], rows, warn };
     },
@@ -881,10 +888,10 @@ const STEP_DEFS = {
     label: '부분합', icon: '≡', desc: '그룹마다 소계 줄 끼우기',
     init: (cols) => ({ by: cols[0] || '', vals: [{ col: cols.find((c, i) => i > 0) || '', fn: 'sum' }], sort: true, grand: true, label: '소계' }),
     apply(t, st) {
-      if (!st.by) throw new Error('기준 열을 골라야 함');
+      if (!st.by) throw new Error('기준 열을 선택해 주십시오');
       const bi = ci(t, st.by);
       const vs = st.vals.filter((v) => v.col || v.fn === 'rows').map((v) => ({ ...v, i: v.fn === 'rows' ? -1 : ci(t, v.col) }));
-      if (!vs.length) throw new Error('계산할 값을 하나 이상 골라야 함');
+      if (!vs.length) throw new Error('계산할 값을 하나 이상 선택해 주십시오');
       // 이미 붙은 소계 줄은 다시 계산하지 않음
       let data = t.rows.filter((r) => !r.kind);
       if (st.sort) data = data.map((r, k) => [r, k]).sort((A, B) => cmp(A[0][bi], B[0][bi]) || A[1] - B[1]).map((x) => x[0]);
@@ -911,7 +918,7 @@ const STEP_DEFS = {
       flush();
       if (st.grand && data.length) out.push(makeRow(data, '총합계', 'grand'));
       const groups = out.filter((r) => r.kind === 'sub').length;
-      return { cols: t.cols, rows: out, warn: !st.sort && groups > new Set(data.map((r) => str(r[bi]))).size ? '같은 그룹이 떨어져 있어 소계가 여러 번 나옴 (정렬 켜기 추천)' : null };
+      return { cols: t.cols, rows: out, warn: !st.sort && groups > new Set(data.map((r) => str(r[bi]))).size ? '같은 그룹이 떨어져 있어 소계가 여러 번 나옵니다. 정렬을 켜는 것을 권장합니다.' : null };
     },
     summary: (st) => `${st.by || '?'} 기준 · ${st.vals.map((v) => v.fn === 'rows' ? '행 수' : `${v.col || '?'} ${fnLabel(v.fn)}`).join(', ')}`,
   },
@@ -919,7 +926,7 @@ const STEP_DEFS = {
     label: '피벗', icon: '⊞', desc: '행×열 교차표',
     init: (cols) => ({ rows: cols[0] ? [cols[0]] : [], col: cols[1] || '', val: cols[2] || '', fn: 'sum', totals: true, zero: false }),
     apply(t, st) {
-      if (!st.col) throw new Error('열 기준을 골라야 함');
+      if (!st.col) throw new Error('열 기준을 선택해 주십시오');
       const ri = st.rows.map((c) => ci(t, c));
       const cix = ci(t, st.col);
       const vi = st.fn === 'rows' ? -1 : ci(t, st.val);
@@ -929,7 +936,7 @@ const STEP_DEFS = {
       for (const r of t.rows) { const k = keyOf(r[cix]); if (!colVals.has(k)) colVals.set(k, r[cix]); }
       let keys = [...colVals.keys()].sort((a, b) => cmp(colVals.get(a), colVals.get(b)));
       let warn = null;
-      if (keys.length > PIVOT_MAX_COLS) { warn = `열 기준 값이 ${keys.length}개라 앞 ${PIVOT_MAX_COLS}개만 사용`; keys = keys.slice(0, PIVOT_MAX_COLS); }
+      if (keys.length > PIVOT_MAX_COLS) { warn = `열 기준 값이 ${keys.length}개라 앞 ${PIVOT_MAX_COLS}개만 사용합니다`; keys = keys.slice(0, PIVOT_MAX_COLS); }
       const groups = new Map();
       for (const r of t.rows) {
         const gk = JSON.stringify(ri.map((i) => str(r[i])));
@@ -1120,7 +1127,7 @@ async function loadTemplate(file) {
     }));
     break;
   }
-  if (!names || !names.length) throw new Error('템플릿에서 머리글을 찾지 못함');
+  if (!names || !names.length) throw new Error('템플릿에서 머리글을 찾지 못했습니다');
   const sh = cur();
   // 템플릿 단계는 항상 맨 끝. 기존 템플릿 단계가 있으면 교체
   sh.steps = sh.steps.filter((s) => s.type !== 'template');
@@ -1128,7 +1135,7 @@ async function loadTemplate(file) {
   const st = { type: 'template', on: true, open: true, file: file.name, targets: autoMatch(names, S.out.cols), styles };
   sh.steps.push(st);
   const hit = st.targets.filter((x) => x.src).length;
-  toast(hit === names.length ? `템플릿 열 ${names.length}개 모두 자동 연결. 추정 표시는 한 번 확인 필요` : `템플릿 열 ${names.length}개 중 ${hit}개 자동 연결. 나머지는 직접 고르면 됨`);
+  toast(hit === names.length ? `템플릿 열 ${names.length}개를 모두 자동 연결했습니다. 추정 표시는 확인해 주십시오.` : `템플릿 열 ${names.length}개 중 ${hit}개를 자동 연결했습니다. 나머지는 직접 선택해 주십시오.`);
   refresh(true);
 }
 
@@ -1301,7 +1308,7 @@ function stepBody(st, cols, idx) {
     case 'group': {
       const out = [h('div', { class: 'lbl' }, '묶을 기준 열 (비우면 전체 하나로)'), multiCols(cols, st.by, () => changed(true)), h('div', { class: 'lbl' }, '계산할 값')];
       st.aggs.forEach((a, k) => out.push(h('div', { class: 'row' },
-        a.fn === 'rows' ? h('span', { class: 'muted', title: '행 수는 열을 고를 필요 없음' }, '—') : colSelect(cols, a.col, (v) => { a.col = v; changed(true); }),
+        a.fn === 'rows' ? h('span', { class: 'muted', title: '행 수는 열을 선택하지 않아도 됩니다' }, '—') : colSelect(cols, a.col, (v) => { a.col = v; changed(true); }),
         select(AGG_FNS, a.fn, (v) => { a.fn = v; changed(true); }),
         h('input', { type: 'text', value: a.name, placeholder: '결과 열 이름', oninput: (e) => { a.name = e.target.value; changed(false); }, onchange: () => changed(true) }),
         h('button', { class: 'icon-btn', title: '빼기', onclick: C(() => st.aggs.splice(k, 1)) }, '×'))));
@@ -1332,7 +1339,7 @@ function stepBody(st, cols, idx) {
         h('div', { class: 'lbl' }, '② 열 기준: 값마다 새 열이 생기는 열'), colSelect(cols, st.col, (v) => { st.col = v; changed(true); }, '열 선택'),
         h('div', { class: 'lbl' }, '③ 값: 칸에 들어갈 계산'),
         h('div', { class: 'row' },
-          st.fn === 'rows' ? h('span', { class: 'muted', title: '행 수는 열을 고를 필요 없음' }, '—') : colSelect(cols, st.val, (v) => { st.val = v; changed(true); }, '열 선택'),
+          st.fn === 'rows' ? h('span', { class: 'muted', title: '행 수는 열을 선택하지 않아도 됩니다' }, '—') : colSelect(cols, st.val, (v) => { st.val = v; changed(true); }, '열 선택'),
           select(fnOpts, st.fn, (v) => { st.fn = v; changed(true); })),
         h('label', { class: 'tgl' }, h('input', { type: 'checkbox', checked: st.totals, onchange: (e) => { st.totals = e.target.checked; changed(true); } }), h('span', null, '합계 행·열 넣기')),
         h('label', { class: 'tgl' }, h('input', { type: 'checkbox', checked: st.zero, onchange: (e) => { st.zero = e.target.checked; changed(true); } }), h('span', null, '해당 없는 칸은 0으로 (끄면 빈 칸)')),
@@ -1498,7 +1505,7 @@ function updateStepMeta() {
     if (card) card.classList.toggle('err', !!info.error);
     const sum = document.querySelector(`[data-sum="${i}"]`); if (sum) sum.textContent = STEP_DEFS[st.type].summary(st);
     const meta = document.querySelector(`[data-meta="${i}"]`);
-    if (meta) meta.textContent = st.on === false ? '꺼져 있음' : `이 단계 뒤: ${(info.rows ?? 0).toLocaleString()}행 · ${info.cols ?? 0}열`;
+    if (meta) meta.textContent = st.on === false ? '꺼짐' : `이 단계 뒤: ${(info.rows ?? 0).toLocaleString()}행 · ${info.cols ?? 0}열`;
     const err = document.querySelector(`[data-err="${i}"]`);
     if (err) { err.hidden = !info.error; err.textContent = info.error ? `건너뜀: ${info.error}` : ''; }
     const warn = document.querySelector(`[data-warn="${i}"]`);
@@ -1540,9 +1547,13 @@ function renderAddMenu() {
 function renderFile() {
   const fi = $('fileInfo'); fi.textContent = '';
   fi.classList.toggle('muted', !S.wb);
-  if (!S.wb) { fi.textContent = '파일을 올리면 여기에 표시'; return; }
+  if (!S.wb) { fi.textContent = '파일을 올리면 여기에 표시됩니다'; return; }
   fi.append(h('span', { class: 'fname' }, S.fileName), h('button', { class: 'link re', onclick: () => $('fileIn').click() }, '다른 파일'),
-    h('button', { class: 'link re', title: '파일을 닫고 브라우저에 저장된 작업도 지움', onclick: closeFile }, '닫기'));
+    h('button', { class: 'link re', title: '엑셀 등에서 표를 복사한 뒤 화면에서 Ctrl+V를 누르십시오', onclick: () => toast(pasteAppendOn() ? '엑셀에서 표를 복사한 뒤 이 화면에서 Ctrl+V를 누르십시오. 현재 시트에 더해집니다.' : '엑셀에서 표를 복사한 뒤 이 화면에서 Ctrl+V를 누르십시오. 현재 작업은 닫힙니다.') }, '붙여넣기'),
+    h('button', { class: 'link re', title: '파일을 닫고 브라우저에 저장된 작업도 삭제합니다', onclick: closeFile }, '닫기'),
+    h('label', { class: 'tgl sm paste-add', title: '켜면 붙여넣은 표를 현재 시트에 더합니다. 열 이름이 모두 같으면 아래에 줄로, 새 이름이 있으면 옆에 열로 붙습니다. 끄면 현재 작업을 닫고 새로 엽니다.' },
+      h('input', { type: 'checkbox', id: 'pasteAppend', checked: pasteAppendOn(), onchange: (e) => { setPasteAppend(e.target.checked); toast(e.target.checked ? '붙여넣기: 기존 데이터에 더하기' : '붙여넣기: 새로 열기'); } }),
+      h('span', null, '붙여넣기 시 기존 데이터에 더하기')));
   const sl = $('sheetList'); sl.textContent = '';
   if (S.isCsv) return;
   // 시트가 많아도 한 줄로: 드롭다운 + 이전/다음
@@ -1571,7 +1582,7 @@ function renderReadInfo() {
   if (sh.merges.length) parts.push(`병합 ${sh.merges.length}곳`);
   const info = $('readInfo'); info.textContent = parts.join(' · ');
   if (b.flagged) {
-    info.append(h('br'), h('b', null, `소계·합계 의심 ${b.flagged}줄`), ` (원본 탭에서 확인, 줄마다 넣기/빼기 가능)`);
+    info.append(h('br'), h('b', null, `소계·합계 의심 ${b.flagged}줄`), ` (원본 탭에서 확인하고 줄마다 넣거나 뺄 수 있습니다)`);
   }
 }
 function selectSheet(sn) {
@@ -1612,7 +1623,7 @@ function renderView() {
   const legend = $('legend');
   if (S.view === 'raw') {
     legend.hidden = false;
-    legend.innerHTML = '<span><i class="l-title"></i>머리글 위 (안 읽음)</span><span><i class="l-hdr"></i>머리글</span><span><i class="l-sub"></i>소계·합계 의심</span><span><i class="l-ed"></i>고친 칸</span><span class="tip">줄 번호를 누르면 그 줄부터 머리글로 지정 · 칸 더블클릭으로 값 수정</span>';
+    legend.innerHTML = '<span><i class="l-title"></i>머리글 위 (안 읽음)</span><span><i class="l-hdr"></i>머리글</span><span><i class="l-sub"></i>소계·합계 의심</span><span><i class="l-ed"></i>고친 칸</span><span class="tip">줄 번호를 누르면 그 줄부터 머리글로 지정됩니다 · 칸을 더블클릭하면 값을 수정할 수 있습니다</span>';
     renderRaw(view);
   } else {
     legend.hidden = true;
@@ -1624,7 +1635,7 @@ function renderView() {
 function renderResult(view) {
   const t = S.out;
   $('shape').innerHTML = `결과 <b>${t.rows.length.toLocaleString()}</b>행 · <b>${t.cols.length}</b>열`;
-  if (!t.cols.length) { view.innerHTML = '<div class="empty-res">남은 열이 없음. 가공 단계를 확인해 줘.</div>'; return; }
+  if (!t.cols.length) { view.innerHTML = '<div class="empty-res">남은 열이 없습니다. 가공 단계를 확인해 주십시오.</div>'; return; }
   const n = Math.min(t.rows.length, PREVIEW_ROWS);
   const xl = S.fmtView;
   const cs = S.colStyles = computeColStyles(t);
@@ -1634,7 +1645,7 @@ function renderResult(view) {
   const nf = cs.map((x) => (x.data && x.data.numFmt) || null);
   const eds = cur().edits && cur().edits.size ? cur().edits : null;
   let html = `<table class="grid res${xl ? ' xl' : ''}"><thead><tr><th class="rn"></th>`;
-  t.cols.forEach((c, i) => { html += `<th class="fh" data-col="${i}" title="눌러서 서식 편집"${xl ? ` style="${esc(hcss[i])}"` : ''}>${esc(c)}<span class="ty">${colType(t.rows, i)}</span></th>`; });
+  t.cols.forEach((c, i) => { html += `<th class="fh" data-col="${i}" title="누르면 서식을 편집합니다"${xl ? ` style="${esc(hcss[i])}"` : ''}>${esc(c)}<span class="ty">${colType(t.rows, i)}</span></th>`; });
   html += '</tr></thead><tbody>';
   for (let r = 0; r < n; r++) {
     const row = t.rows[r], kind = row.kind;
@@ -1649,8 +1660,8 @@ function renderResult(view) {
     html += '</tr>';
   }
   html += '</tbody></table>';
-  if (!t.rows.length) html += '<div class="empty-res">조건에 맞는 행이 없음</div>';
-  if (t.rows.length > n) html += `<div class="more">미리보기는 ${n.toLocaleString()}행까지. 내려받으면 ${t.rows.length.toLocaleString()}행 전부 들어감</div>`;
+  if (!t.rows.length) html += '<div class="empty-res">조건에 맞는 행이 없습니다</div>';
+  if (t.rows.length > n) html += `<div class="more">미리보기는 ${n.toLocaleString()}행까지 표시합니다. 내려받으면 ${t.rows.length.toLocaleString()}행이 모두 들어갑니다.</div>`;
   view.innerHTML = html;
   // 열 너비가 바뀌면 편집 창 위치도 다시
   const pop = $('fmtPop');
@@ -1681,13 +1692,13 @@ function renderRaw(view) {
         flag = `<button class="rflag" data-row="${r}">빠짐</button>`;
       }
     }
-    html += `<tr class="${cls}"><td class="rn click" data-hdr="${r}" title="이 줄부터 머리글">${r + 1}${flag}</td>`;
+    html += `<tr class="${cls}"><td class="rn click" data-hdr="${r}" title="이 줄부터 머리글로 지정">${r + 1}${flag}</td>`;
     const src = r < b.hs ? eg : g; // 머리글 위 제목 줄은 병합 채우기 없이 원래대로
     for (let c = 0; c < ncol; c++) html += cellHtml(src[r][c] === undefined ? null : src[r][c], eds && eds.has(editKey(r, c)));
     html += '</tr>';
   }
   html += '</tbody></table>';
-  if (g.length > n) html += `<div class="more">원본 미리보기는 ${n.toLocaleString()}줄까지</div>`;
+  if (g.length > n) html += `<div class="more">원본 미리보기는 ${n.toLocaleString()}줄까지 표시합니다</div>`;
   view.innerHTML = html;
 }
 
@@ -1816,7 +1827,7 @@ async function copySel(kind) {
   const text = selText(kind, g);
   const ok = await writeClip(text);
   const label = (COPY_FMTS.find(([k]) => k === kind) || [, ''])[1];
-  toast(ok ? `${g.rows.toLocaleString()}행 × ${g.cols}열 복사 (${label})` : '복사 실패. 브라우저 권한 확인', !ok);
+  toast(ok ? `${g.rows.toLocaleString()}행 × ${g.cols}열 복사 (${label})` : '복사 실패. 브라우저 권한을 확인해 주십시오.', !ok);
 }
 
 function cellPos(el) {
@@ -1892,10 +1903,10 @@ function rawDisplayValue(sh, r, c) {
 // 결과 칸 → 원본 칸. 못 찾으면 이유 문자열
 function resultSource(ri, j) {
   const row = S.out.rows[ri], m = S.out.meta[j];
-  if (!row) return '행 없음';
-  if (row.kind) return '소계·합계 줄은 계산된 값이라 못 고침. 원본 탭에서 원래 칸을 고쳐 줘';
-  if (row.o == null) return '집계·피벗 결과 칸은 원본 칸이 없어 못 고침. 원본 탭에서 원래 칸을 고쳐 줘';
-  if (!m || m.c == null) return '가공 단계에서 새로 만든 열이라 못 고침. 원래 열을 고쳐 줘';
+  if (!row) return '행이 없습니다';
+  if (row.kind) return '소계·합계 줄은 계산된 값이라 수정할 수 없습니다. 원본 탭에서 원래 칸을 수정해 주십시오.';
+  if (row.o == null) return '집계·피벗 결과 칸은 원본 칸이 없어 수정할 수 없습니다. 원본 탭에서 원래 칸을 수정해 주십시오.';
+  if (!m || m.c == null) return '가공 단계에서 새로 만든 열이라 수정할 수 없습니다. 원래 열을 수정해 주십시오.';
   return { r: row.o, c: m.c };
 }
 function startEdit(td) {
@@ -1945,21 +1956,29 @@ function commitEdit(ed, text) {
   if (S.undo.length > 200) S.undo.shift();
   setEdit(sh, key, nv);
   refresh(false);
-  if (ed.r >= S.base.hs && ed.r < S.base.hs + S.base.hn && sh.steps.length) toast('머리글을 고쳐서 열 이름이 바뀜. 그 이름을 쓰는 단계는 다시 맞춰야 함');
+  if (ed.r >= S.base.hs && ed.r < S.base.hs + S.base.hn && sh.steps.length) toast('머리글을 수정해 열 이름이 바뀌었습니다. 그 이름을 쓰는 단계는 다시 맞춰 주십시오.');
   if (!ed.fromResult) return;
   // 결과에서 고친 경우: 가공 단계 때문에 다르게 보이면 알림
   const t = S.out;
   const j = t.meta.findIndex((m) => m && m.c === ed.c);
   const ri = j < 0 ? -1 : t.rows.findIndex((row) => row.o === ed.r && !row.kind);
-  if (ri < 0) { toast('원본 칸은 고쳤지만 가공 단계(필터 등) 때문에 결과에서 빠짐'); return; }
-  if (str(t.rows[ri][j]) !== str(nv)) toast(`원본 칸은 고쳤지만 가공 단계 때문에 결과엔 "${str(t.rows[ri][j])}"로 보임`);
+  if (ri < 0) { toast('원본 칸은 수정했지만 가공 단계(필터 등) 때문에 결과에서 빠졌습니다'); return; }
+  if (str(t.rows[ri][j]) !== str(nv)) toast(`원본 칸은 수정했지만 가공 단계 때문에 결과에는 "${str(t.rows[ri][j])}"로 보입니다`);
   if (ri < PREVIEW_ROWS) setSel({ a: [ri, j], b: [ri, j], mode: 'cell' });
 }
 function undoEdit() {
-  const u = S.undo.pop(); if (!u) { toast('되돌릴 수정 없음'); return; }
+  const u = S.undo.pop(); if (!u) { toast('되돌릴 수정이 없습니다'); return; }
   const sh = S.sheets[u.sheet]; if (!sh) return;
+  if (u.append) {
+    // 붙여 더한 줄·새 열 걷어내기
+    sh.grid.length = u.append.len;
+    for (const r of sh.grid) r.length = Math.min(r.length, u.append.width);
+    for (const k of [...sh.edits.keys()]) { const [r, c] = k.split(',').map(Number); if (r >= u.append.len || c >= u.append.width) sh.edits.delete(k); }
+    if (sh.appends) sh.appends.pop();
+    toast('붙여넣어 더한 내용을 되돌렸습니다'); refresh(true); return;
+  }
   for (const x of u.list.slice().reverse()) { if (x.had) sh.edits.set(x.key, x.prev); else sh.edits.delete(x.key); }
-  if (u.sheet !== S.sheet) toast(`'${u.sheet}' 시트의 수정을 되돌림`);
+  if (u.sheet !== S.sheet) toast(`'${u.sheet}' 시트의 수정을 되돌렸습니다`);
   refresh(false);
 }
 function resetEdits() {
@@ -1968,7 +1987,7 @@ function resetEdits() {
   const n = sh.edits.size;
   sh.edits.clear();
   refresh(false);
-  toast(`고친 칸 ${n}개를 원래 값으로 되돌림 (Ctrl+Z로 취소)`);
+  toast(`고친 칸 ${n}개를 원래 값으로 되돌렸습니다 (Ctrl+Z로 취소)`);
 }
 function renderEditsBar() {
   const bar = $('edits'); const sh = cur();
@@ -1978,7 +1997,7 @@ function renderEditsBar() {
   const n = sh.edits ? sh.edits.size : 0;
   bar.innerHTML = n
     ? `<span>고친 칸 <b>${n.toLocaleString()}</b>개</span><button class="btn" id="btnUndoEdit" title="Ctrl+Z">되돌리기</button><button class="btn" id="btnResetEdits">모두 원래대로</button>`
-    : '<span class="hint">칸 더블클릭으로 값 수정</span>';
+    : '<span class="hint">칸을 더블클릭하면 값을 수정할 수 있습니다</span>';
   if (n) { $('btnUndoEdit').onclick = undoEdit; $('btnResetEdits').onclick = resetEdits; }
 }
 function initEditing() {
@@ -2245,7 +2264,7 @@ async function doDownload() {
   } catch (e) { console.error(e); toast(`내려받기 실패: ${e.message || e}`, true); return; }
   const hasGuide = !!guideRows();
   const kind = fmt === 'csv' ? 'CSV' : 'JSON';
-  toast(`${S.out.rows.length.toLocaleString()}행 내려받기 완료${hasGuide ? (fmt !== 'xlsx' ? ` (${kind}에는 가이드 시트가 빠짐. 엑셀로 받으면 포함)` : ' · 가이드 시트 포함') : ''}`);
+  toast(`${S.out.rows.length.toLocaleString()}행 내려받기 완료${hasGuide ? (fmt !== 'xlsx' ? ` (${kind}에는 가이드 시트가 빠집니다. 엑셀로 받으면 포함됩니다)` : ' · 가이드 시트 포함') : ''}`);
 }
 
 // ───────────────────────── 규칙 목록: 브라우저 저장소 + JSON 내보내기·가져오기 ─────────────────────────
@@ -2289,25 +2308,25 @@ function applyRule(rule) {
   $('ruleName').value = rule.name;
   renderRead(); refresh(true); renderRules();
   const errs = S.stepInfo.filter((x) => x.error).length;
-  toast(errs ? `'${rule.name}' 적용. 이 시트와 맞지 않는 단계 ${errs}개는 건너뜀` : `'${rule.name}' 적용`, !!errs);
+  toast(errs ? `'${rule.name}' 적용 완료. 이 시트와 맞지 않는 단계 ${errs}개는 건너뛰었습니다.` : `'${rule.name}' 적용`, !!errs);
 }
 function saveRule() {
   if (!S.wb) return;
   const name = $('ruleName').value.trim();
-  if (!name) { toast('규칙 이름을 넣어야 함', true); $('ruleName').focus(); return; }
-  if (!cur().steps.length) { toast('저장할 가공 단계가 없음', true); return; }
+  if (!name) { toast('규칙 이름을 입력해 주십시오', true); $('ruleName').focus(); return; }
+  if (!cur().steps.length) { toast('저장할 가공 단계가 없습니다', true); return; }
   const lib = readLib();
   const i = lib.findIndex((r) => r.name === name);
   const rule = currentRule(name);
   if (i >= 0) lib[i] = rule; else lib.push(rule);
-  if (!writeLib(lib)) { toast('브라우저 저장소에 저장 못 함 (저장소가 막혀 있음). 내보내기로 따로 보관 필요', true); return; }
+  if (!writeLib(lib)) { toast('브라우저 저장소가 막혀 있어 저장하지 못했습니다. 내보내기로 따로 보관해 주십시오.', true); return; }
   renderRules();
-  toast(i >= 0 ? `'${name}' 덮어씀` : `'${name}' 저장`);
+  toast(i >= 0 ? `'${name}' 덮어쓰기 완료` : `'${name}' 저장 완료`);
 }
 function deleteRule(name) {
   writeLib(readLib().filter((r) => r.name !== name));
   renderRules();
-  toast(`'${name}' 삭제`);
+  toast(`'${name}' 삭제 완료`);
 }
 function fmtSaved(iso) {
   const d = new Date(iso);
@@ -2323,7 +2342,7 @@ function renderRules() {
     let armed = false;
     const del = h('button', { class: 'icon-btn', title: '삭제', onclick: () => {
       if (armed) { deleteRule(r.name); return; }
-      armed = true; del.textContent = '삭제?'; del.classList.add('armed');
+      armed = true; del.textContent = '삭제 확인'; del.classList.add('armed');
       setTimeout(() => { armed = false; del.textContent = '×'; del.classList.remove('armed'); }, 2500);
     } }, '×');
     box.append(h('div', { class: 'rule-item' + (r.name === $('ruleName').value.trim() ? ' on' : '') },
@@ -2336,22 +2355,22 @@ function renderRules() {
 }
 function exportRules() {
   const lib = readLib();
-  if (!lib.length) { toast('저장된 규칙이 없음', true); return; }
+  if (!lib.length) { toast('저장된 규칙이 없습니다', true); return; }
   const data = { app: RULE_APP, version: 3, exportedAt: new Date().toISOString(), rules: lib };
   download(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), `data-shaper_규칙목록_${fmtDate(new Date(), 'YYYYMMDD')}.json`);
   toast(`규칙 ${lib.length}개 내보내기 완료`);
 }
 async function importRules(file) {
   let data;
-  try { data = JSON.parse(await file.text()); } catch (e) { toast('규칙 파일을 읽지 못함 (JSON 형식 아님)', true); return; }
-  if (!data || data.app !== RULE_APP) { toast('이 도구에서 내보낸 규칙 파일이 아님', true); return; }
+  try { data = JSON.parse(await file.text()); } catch (e) { toast('규칙 파일을 읽지 못했습니다 (JSON 형식이 아닙니다)', true); return; }
+  if (!data || data.app !== RULE_APP) { toast('이 도구에서 내보낸 규칙 파일이 아닙니다', true); return; }
   // version 3: 목록, 그 이전: 규칙 하나 또는 키별 묶음
   let incoming = [];
   if (Array.isArray(data.rules)) incoming = data.rules;
   else if (data.rules && typeof data.rules === 'object') incoming = Object.entries(data.rules).map(([k, r]) => ({ ...r, name: r.name || k.replace(/^(sheet|file):/, '') }));
   else if (validRule(data)) incoming = [{ ...data, name: data.name || data.sheet || file.name.replace(/\.json$/i, '') }];
   incoming = incoming.filter((r) => validRule(r) && r.name);
-  if (!incoming.length) { toast('가져올 수 있는 규칙이 없음', true); return; }
+  if (!incoming.length) { toast('가져올 수 있는 규칙이 없습니다', true); return; }
   const lib = readLib();
   let replaced = 0;
   for (const r of incoming) {
@@ -2360,8 +2379,8 @@ async function importRules(file) {
   }
   const ok = writeLib(lib);
   renderRules();
-  const msg = `규칙 ${incoming.length}개 가져옴${replaced ? ` (같은 이름 ${replaced}개 덮어씀)` : ''}. 목록에서 골라 적용`;
-  toast(ok ? msg : '브라우저 저장소가 막혀 가져오지 못함', !ok);
+  const msg = `규칙 ${incoming.length}개를 가져왔습니다${replaced ? ` (같은 이름 ${replaced}개 덮어씀)` : ''}. 목록에서 골라 적용해 주십시오.`;
+  toast(ok ? msg : '브라우저 저장소가 막혀 가져오지 못했습니다', !ok);
 }
 function resetRule() {
   const sh = cur(); if (!sh) return;
@@ -2371,7 +2390,7 @@ function resetRule() {
   sh.read = { headerStart: d.headerStart, headerRows: d.headerRows, fillMerges: true, dropSubtotals: true };
   $('ruleName').value = '';
   renderRead(); refresh(true); renderRules();
-  toast('이 시트 단계 초기화 (저장된 규칙은 그대로)');
+  toast('이 시트의 단계를 초기화했습니다 (저장된 규칙은 유지)');
 }
 // 이전 버전(시트별 자동 저장)에 남은 규칙을 목록으로 옮김
 function migrateOldStore() {
@@ -2421,7 +2440,7 @@ const idbAll = (store) => idbDo(store, 'readonly', (s) => s.getAllKeys());
 function sessionState() {
   const sheets = {};
   for (const [sn, sh] of Object.entries(S.sheets)) {
-    sheets[sn] = { read: sh.read, steps: sh.steps.map(({ _scroll, ...rest }) => rest), toggled: [...sh.toggled], fmt: sh.fmt || { cols: {}, head: {} }, edits: sh.edits ? [...sh.edits] : [] };
+    sheets[sn] = { read: sh.read, steps: sh.steps.map(({ _scroll, ...rest }) => rest), toggled: [...sh.toggled], fmt: sh.fmt || { cols: {}, head: {} }, edits: sh.edits ? [...sh.edits] : [], appends: sh.appends || [] };
   }
   return {
     alive: Date.now(), fileName: S.fileName, sheet: S.sheet, view: S.view, fmtView: S.fmtView, sheets,
@@ -2507,7 +2526,7 @@ function offerResume(key, st) {
           const f = await idbGet('files', key);
           await idbPut('files', sessToken, f); await idbPut('states', sessToken, { ...st, closed: false });
           await idbDel('files', key); await idbDel('states', key);
-        } catch (e) { toast('이전 작업을 불러오지 못함', true); return; }
+        } catch (e) { toast('이전 작업을 불러오지 못했습니다', true); return; }
         await restoreFrom(sessToken, '이전 작업 이어서 열기');
       } }, '이어서 하기'),
       h('button', { class: 'btn ghost', id: 'btnDiscard', onclick: async () => {
@@ -2542,6 +2561,9 @@ async function restoreFrom(key, msg) {
   if (!S.wb) return;
   for (const [sn, x] of Object.entries(st.sheets || {})) {
     const sh = S.sheets[sn]; if (!sh) continue;
+    // 붙여 더한 줄은 파일에 없으니 먼저 다시 붙임 (수정 칸 위치가 그 줄을 가리킬 수 있음)
+    sh.appends = Array.isArray(x.appends) ? x.appends : [];
+    for (const a of sh.appends) applyAppend(sh, a);
     if (x.read) Object.assign(sh.read, x.read);
     sh.steps = (x.steps || []).filter((s) => STEP_DEFS[s.type]);
     sh.toggled = new Set(x.toggled || []);
@@ -2566,7 +2588,7 @@ function closeFile() {
   $('view').hidden = true; $('view').textContent = ''; $('drop').hidden = false;
   $('sheetList').textContent = ''; $('steps').textContent = ''; $('ruleName').value = '';
   renderFile();
-  toast('파일 닫음 · 브라우저에 저장된 작업도 지움');
+  toast('파일을 닫았습니다. 브라우저에 저장된 작업도 삭제했습니다.');
 }
 
 // ───────────────────────── 파일 열기 ─────────────────────────
@@ -2595,11 +2617,127 @@ async function openFile(file, opt = {}) {
     renderFile(); renderRead(); refresh(true); updateOutName(); renderRules();
     if (opt.restore) return;
     const n = readLib().filter((r) => r.sheet === S.sheet).length;
-    toast(`${file.name} 읽음 · 시트 ${wb.SheetNames.length}개${n ? ` · 이 시트용 저장 규칙 ${n}개 있음` : ''}`);
+    if (opt.pasted) {
+      const g = S.sheets[S.sheet].grid;
+      toast(`붙여넣은 표를 읽었습니다 · ${g.length.toLocaleString()}줄 × ${(g[0] || []).length}열${n ? ` · 이 시트용 저장 규칙 ${n}개` : ''}`);
+    } else toast(`${file.name} 읽기 완료 · 시트 ${wb.SheetNames.length}개${n ? ` · 이 시트용 저장 규칙 ${n}개` : ''}`);
   } catch (e) {
     console.error(e);
-    toast(`파일을 읽지 못함: ${e.message || e}`, true);
+    toast(`파일을 읽지 못했습니다: ${e.message || e}`, true);
   }
+}
+
+// ───────────────────────── 붙여넣기로 열기 ─────────────────────────
+// 엑셀·구글 시트에서 복사한 표는 클립보드에 탭 구분 텍스트로 들어옴.
+// 붙여넣은 내용은 .tsv 파일로 만들어 파일 열기와 같은 길로 보냄 (작업 복원·규칙도 그대로)
+const PASTE_PREFIX = '붙여넣기_';
+function pasteFileName() {
+  const d = new Date();
+  return `${PASTE_PREFIX}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.tsv`;
+}
+function pastedTable(text) {
+  text = text.replace(/^\uFEFF/, '');
+  if (!text.trim()) return null;
+  // 탭도 줄바꿈도 없으면 표가 아니라 글자 하나로 봄
+  if (!text.includes('\t') && !/[\r\n]./.test(text.replace(/[\r\n]+$/, ''))) return null;
+  return text;
+}
+// 더하기 모드: 붙여넣은 표의 첫 줄을 머리글로 보고 지금 시트에 붙임.
+// 이름이 전부 기존 열이면 아래로(줄 추가), 새 이름이 있으면 옆으로(열 추가).
+// 옆으로 붙일 때 기존과 같은 이름 열이 있으면 그 값으로 줄을 맞추고, 없으면 줄 순서대로
+const APPEND_KEY = 'data-shaper:pasteAppend';
+function pasteAppendOn() { try { return localStorage.getItem(APPEND_KEY) === '1'; } catch (e) { return false; } }
+function setPasteAppend(on) { try { localStorage.setItem(APPEND_KEY, on ? '1' : '0'); } catch (e) { /* 저장 막힘: 이번만 */ } }
+function normName(v) { return str(v).trim().replace(/\s+/g, ' '); }
+function keyStr(v) { return str(v).trim(); }
+function planAppend(sh, rows) {
+  const base = buildBase(sh);
+  const head = (rows[0] || []).map(normName);
+  const byName = new Map(base.cols.map((n, i) => [n, base.src[i]]));
+  const width = sh.grid.reduce((a, r) => Math.max(a, r.length), 0);
+  const hdrRow = Math.min(base.hs + base.hn - 1, sh.grid.length - 1);
+  const data = rows.slice(1).filter((r) => filled(r) > 0);
+  const named = head.map((n, j) => [n, j]).filter(([n]) => n);
+  const fresh = named.filter(([n]) => !byName.has(n));
+  const plan = { width, hdrRow, newCols: [], rows: [], cells: [] };
+  if (!named.length) return { ...plan, error: '첫 줄에 머리글이 없습니다. 머리글 줄까지 같이 복사해 주십시오.' };
+
+  if (!fresh.length) {
+    // 아래로: 같은 이름 열 자리에 값 넣어 줄 추가
+    plan.mode = 'rows';
+    const map = head.map((n) => (n && byName.has(n) ? byName.get(n) : -1));
+    plan.rows = data.map((r) => { const row = new Array(width).fill(null); r.forEach((v, j) => { if (map[j] >= 0 && !isEmpty(v)) row[map[j]] = v; }); return row; });
+    return plan;
+  }
+
+  // 옆으로: 새 이름 열만 오른쪽에 추가
+  plan.mode = 'cols';
+  const seen = new Set();
+  const add = fresh.filter(([n]) => (seen.has(n) ? false : (seen.add(n), true))); // 같은 이름 두 번이면 첫 번째만
+  plan.newCols = add.map(([n, j], k) => ({ c: width + k, name: n, j }));
+  const keyHit = named.find(([n]) => byName.has(n));
+  const targets = base.rows.map((r) => r.o);
+  let pairs = []; // [원본 줄, 붙여넣은 줄]
+  if (keyHit) {
+    const [kn, kj] = keyHit; const kc = base.cols.indexOf(kn);
+    plan.key = kn;
+    const idx = new Map();
+    base.rows.forEach((r) => { const k = keyStr(r[kc]); if (k && !idx.has(k)) idx.set(k, r.o); });
+    let miss = 0;
+    const used = new Set();
+    for (const r of data) {
+      const o = idx.get(keyStr(r[kj]));
+      if (o == null || used.has(o)) { miss++; continue; }
+      used.add(o); pairs.push([o, r]);
+    }
+    plan.miss = miss; plan.blank = targets.length - used.size;
+  } else {
+    pairs = data.slice(0, targets.length).map((r, i) => [targets[i], r]);
+    plan.miss = Math.max(0, data.length - targets.length); plan.blank = Math.max(0, targets.length - data.length);
+  }
+  for (const [o, r] of pairs) for (const nc of plan.newCols) if (!isEmpty(r[nc.j])) plan.cells.push([o, nc.c, r[nc.j]]);
+  plan.matched = pairs.length;
+  return plan;
+}
+// 계획을 원본 칸에 반영 (복원 때도 같은 함수로 다시 적용)
+function applyAppend(sh, a) {
+  const w = a.width + a.newCols.length;
+  for (const r of sh.grid) while (r.length < w) r.push(null);
+  for (const nc of a.newCols) if (nc.name && sh.grid[a.hdrRow]) sh.grid[a.hdrRow][nc.c] = nc.name;
+  for (const [r, c, v] of a.cells || []) if (sh.grid[r]) sh.grid[r][c] = v;
+  for (const r of a.rows) { const x = r.slice(); while (x.length < w) x.push(null); sh.grid.push(x); }
+}
+function appendPasted(t) {
+  const sh = cur();
+  const rows = parseCsv(t, '\t');
+  while (rows.length && filled(rows[rows.length - 1]) === 0) rows.pop();
+  const a = planAppend(sh, rows);
+  if (a.error) { toast(a.error, true); return; }
+  if (a.mode === 'rows' && !a.rows.length) { toast('더할 데이터 줄이 없습니다 (머리글만 붙여넣음)', true); return; }
+  if (a.mode === 'cols' && !a.matched) { toast(a.key ? `'${a.key}' 값이 맞는 줄이 없어 열을 붙이지 않았습니다` : '붙일 데이터 줄이 없습니다', true); return; }
+  const before = sh.grid.length;
+  applyAppend(sh, a);
+  (sh.appends = sh.appends || []).push(a);
+  S.undo.push({ sheet: S.sheet, append: { len: before, width: a.width } });
+  if (S.undo.length > 200) S.undo.shift();
+  refresh(true);
+  if (a.mode === 'rows') { toast(`아래에 ${a.rows.length.toLocaleString()}줄을 더했습니다 · Ctrl+Z로 되돌리기`); return; }
+  const how = a.key ? `'${a.key}' 값으로 줄 맞춤` : '줄 순서대로';
+  const warn = [a.miss ? `못 붙인 줄 ${a.miss}개` : '', a.blank ? `빈 칸으로 남은 줄 ${a.blank}개` : ''].filter(Boolean).join(', ');
+  toast(`옆에 열 ${a.newCols.length}개를 붙였습니다(${a.newCols.map((x) => x.name).join(', ')}) · ${how}${warn ? ` · ${warn}` : ''} · Ctrl+Z로 되돌리기`, !!a.miss);
+}
+function onPaste(e) {
+  if (editing) return;
+  const ae = document.activeElement;
+  if (ae && (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable)) return;
+  const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+  const t = pastedTable(text || '');
+  if (!t) { if (!S.wb) toast('붙여넣은 내용이 표가 아닙니다. 엑셀에서 두 칸 이상 골라 복사해 주십시오.', true); return; }
+  e.preventDefault();
+  const rows = t.replace(/[\r\n]+$/, '').split(/\r\n|\n|\r/).length;
+  if (S.wb && pasteAppendOn()) { appendPasted(t); return; }
+  if (S.wb && !confirm(`붙여넣은 표(약 ${rows.toLocaleString()}줄)로 새로 여시겠습니까?\n현재 열린 "${S.fileName}" 작업은 닫힙니다. 저장한 규칙은 유지됩니다.`)) return;
+  openFile(new File([t], pasteFileName(), { type: 'text/tab-separated-values' }), { pasted: true });
 }
 
 // ───────────────────────── 이벤트 연결 ─────────────────────────
@@ -2650,7 +2788,7 @@ function bind() {
     if (rn && S.view === 'raw') {
       const sh = cur(); sh.read.headerStart = +rn.dataset.hdr; sh.toggled = new Set();
       renderRead(); refresh(true);
-      toast(`${sh.read.headerStart + 1}번째 줄부터 머리글로 지정`);
+      toast(`${sh.read.headerStart + 1}번째 줄부터 머리글로 지정했습니다`);
     }
   });
 
@@ -2666,6 +2804,7 @@ function bind() {
     if (/\.json$/i.test(f.name)) { importRules(f); return; }
     openFile(f);
   });
+  document.addEventListener('paste', onPaste);
   renderAddMenu();
   migrateOldStore();
 }

@@ -92,6 +92,8 @@ select option { background: var(--surface); color: var(--text); }
 .file-info { font-size: 13px; word-break: break-all; }
 .file-info .fname { font-weight: 600; }
 .file-info .re { margin-left: 6px; }
+.file-info .paste-add { margin-top: 8px; font-size: 12px; color: var(--text-2); word-break: keep-all; }
+.file-info .paste-add input { width: 13px; height: 13px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .chip {
   border: 1px solid var(--line-2); background: var(--surface); border-radius: 999px; padding: 3px 11px;
@@ -367,6 +369,16 @@ table.grid { border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
 .drop-icon { font-size: 34px; color: var(--accent); }
 .drop-t { font-size: 16px; font-weight: 600; margin-top: 6px; }
 .drop-s { color: var(--text-2); margin-top: 4px; }
+.paste-box {
+  width: min(520px, 100%); border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2);
+  padding: 12px 16px; text-align: center;
+}
+.paste-t { font-weight: 600; font-size: 14px; }
+.paste-s { color: var(--text-2); font-size: 12.5px; margin-top: 4px; }
+kbd {
+  display: inline-block; min-width: 1.6em; padding: 1px 6px; border: 1px solid var(--line-2); border-bottom-width: 2px;
+  border-radius: 5px; background: var(--surface); font-size: 12px; font-weight: 600; line-height: 1.4; font-family: inherit; text-align: center;
+}
 
 .toast {
   position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%); background: var(--text); color: var(--surface);
