@@ -3227,62 +3227,89 @@ function pastedTable(text) {
   if (!text.includes('\t') && !/[\r\n]./.test(text.replace(/[\r\n]+$/, ''))) return null;
   return text;
 }
-// 더하기 모드: 붙여넣은 줄을 지금 시트 원본 끝에 붙임.
-// 첫 줄이 기존 머리글과 이름이 맞으면 이름으로 맞추고(없는 이름은 오른쪽 새 열), 아니면 열 순서대로
+// 더하기 모드: 붙여넣은 표의 첫 줄을 머리글로 보고 지금 시트에 붙임.
+// 이름이 전부 기존 열이면 아래로(줄 추가), 새 이름이 있으면 옆으로(열 추가).
+// 옆으로 붙일 때 기존과 같은 이름 열이 있으면 그 값으로 줄을 맞추고, 없으면 줄 순서대로
 const APPEND_KEY = 'data-shaper:pasteAppend';
 function pasteAppendOn() { try { return localStorage.getItem(APPEND_KEY) === '1'; } catch (e) { return false; } }
 function setPasteAppend(on) { try { localStorage.setItem(APPEND_KEY, on ? '1' : '0'); } catch (e) { /* 저장 막힘: 이번만 */ } }
 function normName(v) { return str(v).trim().replace(/\s+/g, ' '); }
+function keyStr(v) { return str(v).trim(); }
 function planAppend(sh, rows) {
   const base = buildBase(sh);
-  const first = rows[0] || [];
-  const nonEmpty = first.filter((v) => !isEmpty(v));
+  const head = (rows[0] || []).map(normName);
   const byName = new Map(base.cols.map((n, i) => [n, base.src[i]]));
-  const hits = nonEmpty.filter((v) => byName.has(normName(v))).length;
-  // 머리글 판정: 이름 2개 이상 일치, 또는 칸이 하나뿐인데 일치
-  const isHdr = nonEmpty.length > 0 && (hits >= 2 || (hits === 1 && nonEmpty.length === 1));
   const width = sh.grid.reduce((a, r) => Math.max(a, r.length), 0);
-  const map = []; const newCols = [];
-  if (isHdr) {
-    first.forEach((v, j) => {
-      const n = normName(v);
-      if (!n) { map[j] = -1; return; }
-      if (byName.has(n)) { map[j] = byName.get(n); byName.delete(n); return; } // 같은 이름 두 번이면 두 번째는 새 열
-      map[j] = width + newCols.length; newCols.push({ c: map[j], name: n });
-    });
-  } else {
-    const w = rows.reduce((a, r) => Math.max(a, r.length), 0);
-    for (let j = 0; j < w; j++) {
-      if (j < base.src.length) map[j] = base.src[j];
-      else { map[j] = width + newCols.length; newCols.push({ c: map[j], name: null }); }
-    }
-  }
-  const data = (isHdr ? rows.slice(1) : rows).filter((r) => filled(r) > 0);
   const hdrRow = Math.min(base.hs + base.hn - 1, sh.grid.length - 1);
-  const out = data.map((r) => { const row = new Array(width + newCols.length).fill(null); r.forEach((v, j) => { if (map[j] >= 0 && !isEmpty(v)) row[map[j]] = v; }); return row; });
-  return { isHdr, rows: out, newCols, hdrRow, width };
+  const data = rows.slice(1).filter((r) => filled(r) > 0);
+  const named = head.map((n, j) => [n, j]).filter(([n]) => n);
+  const fresh = named.filter(([n]) => !byName.has(n));
+  const plan = { width, hdrRow, newCols: [], rows: [], cells: [] };
+  if (!named.length) return { ...plan, error: '첫 줄에 머리글이 없음 · 머리글 줄까지 같이 복사' };
+
+  if (!fresh.length) {
+    // 아래로: 같은 이름 열 자리에 값 넣어 줄 추가
+    plan.mode = 'rows';
+    const map = head.map((n) => (n && byName.has(n) ? byName.get(n) : -1));
+    plan.rows = data.map((r) => { const row = new Array(width).fill(null); r.forEach((v, j) => { if (map[j] >= 0 && !isEmpty(v)) row[map[j]] = v; }); return row; });
+    return plan;
+  }
+
+  // 옆으로: 새 이름 열만 오른쪽에 추가
+  plan.mode = 'cols';
+  const seen = new Set();
+  const add = fresh.filter(([n]) => (seen.has(n) ? false : (seen.add(n), true))); // 같은 이름 두 번이면 첫 번째만
+  plan.newCols = add.map(([n, j], k) => ({ c: width + k, name: n, j }));
+  const keyHit = named.find(([n]) => byName.has(n));
+  const targets = base.rows.map((r) => r.o);
+  let pairs = []; // [원본 줄, 붙여넣은 줄]
+  if (keyHit) {
+    const [kn, kj] = keyHit; const kc = base.cols.indexOf(kn);
+    plan.key = kn;
+    const idx = new Map();
+    base.rows.forEach((r) => { const k = keyStr(r[kc]); if (k && !idx.has(k)) idx.set(k, r.o); });
+    let miss = 0;
+    const used = new Set();
+    for (const r of data) {
+      const o = idx.get(keyStr(r[kj]));
+      if (o == null || used.has(o)) { miss++; continue; }
+      used.add(o); pairs.push([o, r]);
+    }
+    plan.miss = miss; plan.blank = targets.length - used.size;
+  } else {
+    pairs = data.slice(0, targets.length).map((r, i) => [targets[i], r]);
+    plan.miss = Math.max(0, data.length - targets.length); plan.blank = Math.max(0, targets.length - data.length);
+  }
+  for (const [o, r] of pairs) for (const nc of plan.newCols) if (!isEmpty(r[nc.j])) plan.cells.push([o, nc.c, r[nc.j]]);
+  plan.matched = pairs.length;
+  return plan;
 }
 // 계획을 원본 칸에 반영 (복원 때도 같은 함수로 다시 적용)
 function applyAppend(sh, a) {
   const w = a.width + a.newCols.length;
   for (const r of sh.grid) while (r.length < w) r.push(null);
   for (const nc of a.newCols) if (nc.name && sh.grid[a.hdrRow]) sh.grid[a.hdrRow][nc.c] = nc.name;
-  for (const r of a.rows) sh.grid.push(r.slice());
+  for (const [r, c, v] of a.cells || []) if (sh.grid[r]) sh.grid[r][c] = v;
+  for (const r of a.rows) { const x = r.slice(); while (x.length < w) x.push(null); sh.grid.push(x); }
 }
 function appendPasted(t) {
   const sh = cur();
   const rows = parseCsv(t, '\t');
   while (rows.length && filled(rows[rows.length - 1]) === 0) rows.pop();
   const a = planAppend(sh, rows);
-  if (!a.rows.length) { toast('더할 데이터 줄이 없음 (머리글만 붙여넣음)', true); return; }
+  if (a.error) { toast(a.error, true); return; }
+  if (a.mode === 'rows' && !a.rows.length) { toast('더할 데이터 줄이 없음 (머리글만 붙여넣음)', true); return; }
+  if (a.mode === 'cols' && !a.matched) { toast(a.key ? `'${a.key}' 값이 맞는 줄이 없어 열을 붙이지 않음` : '붙일 데이터 줄이 없음', true); return; }
   const before = sh.grid.length;
   applyAppend(sh, a);
   (sh.appends = sh.appends || []).push(a);
   S.undo.push({ sheet: S.sheet, append: { len: before, width: a.width } });
   if (S.undo.length > 200) S.undo.shift();
   refresh(true);
-  const nn = a.newCols.length ? ` · 새 열 ${a.newCols.length}개${a.newCols.some((x) => x.name) ? `(${a.newCols.filter((x) => x.name).map((x) => x.name).join(', ')})` : ''}` : '';
-  toast(`${a.rows.length.toLocaleString()}줄 더함 · ${a.isHdr ? '머리글 이름으로 맞춤' : '머리글 없음, 열 순서대로'}${nn} · Ctrl+Z로 되돌리기`);
+  if (a.mode === 'rows') { toast(`아래로 ${a.rows.length.toLocaleString()}줄 더함 · Ctrl+Z로 되돌리기`); return; }
+  const how = a.key ? `'${a.key}' 값으로 줄 맞춤` : '줄 순서대로';
+  const warn = [a.miss ? `못 붙인 줄 ${a.miss}개` : '', a.blank ? `빈 칸으로 남은 줄 ${a.blank}개` : ''].filter(Boolean).join(', ');
+  toast(`옆으로 열 ${a.newCols.length}개 붙임(${a.newCols.map((x) => x.name).join(', ')}) · ${how}${warn ? ` · ${warn}` : ''} · Ctrl+Z로 되돌리기`, !!a.miss);
 }
 function onPaste(e) {
   if (editing) return;

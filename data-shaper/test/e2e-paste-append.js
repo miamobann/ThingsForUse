@@ -34,34 +34,44 @@ const out = (page) => page.evaluate(() => ({ cols: S.out.cols, rows: S.out.rows.
   await page.check('#pasteAppend');
   await page.evaluate(() => document.activeElement.blur());
 
-  // 머리글 같이, 순서 다르고 새 열(비고)
-  await paste(page, '이름\t사번\t비고\n박가짜\t003\t신규\n');
+  // 이름 전부 기존 열(순서 다름) → 아래로
+  await paste(page, '이름\t사번\n박가짜\t003\n');
   let o = await out(page);
-  console.log(JSON.stringify(o));
-  assert(o.cols.join('|') === '사번|이름|매출|비고', '이름으로 맞추고 새 열은 오른쪽');
-  assert(o.rows[2].join('|') === '003|박가짜||신규', '순서 다른 열도 제자리');
+  assert(o.cols.join('|') === '사번|이름|매출' && o.rows[2].join('|') === '003|박가짜|', '이름 전부 같으면 아래로, 순서 달라도 제자리');
 
-  // 머리글 없이 데이터만 → 열 순서대로
-  await paste(page, '004\t최가짜\t400\t\n005\t정가짜\t500\t메모\n');
+  // 같은 이름 열(사번) + 새 이름(부서, 비고) → 옆으로, 사번 값으로 줄 맞춤 (순서 섞음, 없는 사번 하나)
+  await paste(page, '부서\t사번\t비고\n영업\t003\t신규\n총무\t001\t\n개발\t999\t없음\n');
   o = await out(page);
-  assert(o.rows.length === 5 && o.rows[4].join('|') === '005|정가짜|500|메모', '머리글 없으면 열 순서대로');
-  const toastTxt = await page.evaluate(() => $('toast').textContent);
-  console.log('토스트:', toastTxt);
+  console.log(JSON.stringify(o), await page.evaluate(() => $('toast').textContent));
+  assert(o.cols.join('|') === '사번|이름|매출|부서|비고', '새 이름 열만 오른쪽에');
+  assert(o.rows[0].join('|') === '001|김가짜|100|총무|' && o.rows[2].join('|') === '003|박가짜||영업|신규' && o.rows[1][3] === '', '사번으로 줄 맞춤, 없는 줄은 빈 칸');
+  assert(o.rows.length === 3, '줄 수 그대로');
+
+  // 같은 이름 열 없음 → 줄 순서대로 옆으로
+  await paste(page, '점수\n10\n20\n30\n40\n');
+  o = await out(page);
+  assert(o.cols[5] === '점수' && o.rows.map((r) => r[5]).join('|') === '10|20|30', '공통 열 없으면 줄 순서대로, 남는 줄 버림');
+  console.log('토스트:', await page.evaluate(() => $('toast').textContent));
+
+  // 아래로 하나 더 (새로고침 확인용)
+  await paste(page, '사번\t이름\t매출\n004\t최가짜\t400\n005\t정가짜\t500\n');
+  o = await out(page);
+  assert(o.rows.length === 5 && o.rows[4].join('|') === '005|정가짜|500|||', '아래로 두 줄');
 
   // 더한 줄 칸 수정 후 새로고침 → 그대로
   await page.evaluate(() => { const sh = cur(); setEdit(sh, `${S.out.rows[4].o},1`, '정진짜'); refresh(false); });
   await page.waitForTimeout(600);
   await page.reload(); await page.waitForSelector('table.grid'); await page.waitForTimeout(400);
   o = await out(page);
-  assert(o.rows.length === 5 && o.cols.length === 4 && o.rows[4][1] === '정진짜', '새로고침 뒤 더한 줄·새 열·수정 유지');
+  assert(o.rows.length === 5 && o.cols.length === 6 && o.rows[2][4] === '신규' && o.rows[4][1] === '정진짜', '새로고침 뒤 더한 줄·새 열·수정 유지');
   assert(await page.isChecked('#pasteAppend'), '토글 상태 유지');
 
   // 되돌리기는 새로고침 전 기록이라 새로 더한 뒤 확인
-  await paste(page, '006\t한가짜\t600\n');
+  await paste(page, '사번\t이름\t매출\t부서\t비고\n006\t한가짜\t600\t인사\t-\n');
   assert((await out(page)).rows.length === 6, '한 줄 더함');
   await page.keyboard.press('Control+z'); await page.waitForTimeout(300);
   o = await out(page);
-  assert(o.rows.length === 5 && o.cols.length === 4, 'Ctrl+Z로 방금 더한 줄만 빠짐');
+  assert(o.rows.length === 5 && o.cols.length === 6, 'Ctrl+Z로 방금 더한 줄만 빠짐');
   await page.screenshot({ path: `${SHOTS}/paste-append.png` });
 
   // 토글 끄면 기존처럼 확인창 후 새로 열기
