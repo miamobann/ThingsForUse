@@ -101,6 +101,8 @@ select option { background: var(--surface); color: var(--text); }
 .file-info { font-size: 13px; word-break: break-all; }
 .file-info .fname { font-weight: 600; }
 .file-info .re { margin-left: 6px; }
+.file-info .paste-add { margin-top: 8px; font-size: 12px; color: var(--text-2); word-break: keep-all; }
+.file-info .paste-add input { width: 13px; height: 13px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .chip {
   border: 1px solid var(--line-2); background: var(--surface); border-radius: 999px; padding: 3px 11px;
@@ -2132,8 +2134,11 @@ function renderFile() {
   fi.classList.toggle('muted', !S.wb);
   if (!S.wb) { fi.textContent = '파일을 올리면 여기에 표시'; return; }
   fi.append(h('span', { class: 'fname' }, S.fileName), h('button', { class: 'link re', onclick: () => $('fileIn').click() }, '다른 파일'),
-    h('button', { class: 'link re', title: '엑셀 등에서 표를 복사한 뒤 화면에서 Ctrl+V', onclick: () => toast('엑셀에서 표를 복사한 뒤 이 화면에서 Ctrl+V · 지금 작업은 닫힘') }, '붙여넣기'),
-    h('button', { class: 'link re', title: '파일을 닫고 브라우저에 저장된 작업도 지움', onclick: closeFile }, '닫기'));
+    h('button', { class: 'link re', title: '엑셀 등에서 표를 복사한 뒤 화면에서 Ctrl+V', onclick: () => toast(pasteAppendOn() ? '엑셀에서 표를 복사한 뒤 이 화면에서 Ctrl+V · 지금 시트 끝에 더함' : '엑셀에서 표를 복사한 뒤 이 화면에서 Ctrl+V · 지금 작업은 닫힘') }, '붙여넣기'),
+    h('button', { class: 'link re', title: '파일을 닫고 브라우저에 저장된 작업도 지움', onclick: closeFile }, '닫기'),
+    h('label', { class: 'tgl sm paste-add', title: '켜면 Ctrl+V로 붙여넣은 표를 지금 시트 끝에 더함. 끄면 지금 작업을 닫고 새로 엶' },
+      h('input', { type: 'checkbox', id: 'pasteAppend', checked: pasteAppendOn(), onchange: (e) => { setPasteAppend(e.target.checked); toast(e.target.checked ? '붙여넣기: 지금 데이터 끝에 더함' : '붙여넣기: 새로 열기'); } }),
+      h('span', null, '붙여넣기 시 기존 데이터에 더하기')));
   const sl = $('sheetList'); sl.textContent = '';
   if (S.isCsv) return;
   // 시트가 많아도 한 줄로: 드롭다운 + 이전/다음
@@ -2549,6 +2554,14 @@ function commitEdit(ed, text) {
 function undoEdit() {
   const u = S.undo.pop(); if (!u) { toast('되돌릴 수정 없음'); return; }
   const sh = S.sheets[u.sheet]; if (!sh) return;
+  if (u.append) {
+    // 붙여 더한 줄·새 열 걷어내기
+    sh.grid.length = u.append.len;
+    for (const r of sh.grid) r.length = Math.min(r.length, u.append.width);
+    for (const k of [...sh.edits.keys()]) { const [r, c] = k.split(',').map(Number); if (r >= u.append.len || c >= u.append.width) sh.edits.delete(k); }
+    if (sh.appends) sh.appends.pop();
+    toast('붙여 더한 줄을 되돌림'); refresh(true); return;
+  }
   for (const x of u.list.slice().reverse()) { if (x.had) sh.edits.set(x.key, x.prev); else sh.edits.delete(x.key); }
   if (u.sheet !== S.sheet) toast(`'${u.sheet}' 시트의 수정을 되돌림`);
   refresh(false);
@@ -3012,7 +3025,7 @@ const idbAll = (store) => idbDo(store, 'readonly', (s) => s.getAllKeys());
 function sessionState() {
   const sheets = {};
   for (const [sn, sh] of Object.entries(S.sheets)) {
-    sheets[sn] = { read: sh.read, steps: sh.steps.map(({ _scroll, ...rest }) => rest), toggled: [...sh.toggled], fmt: sh.fmt || { cols: {}, head: {} }, edits: sh.edits ? [...sh.edits] : [] };
+    sheets[sn] = { read: sh.read, steps: sh.steps.map(({ _scroll, ...rest }) => rest), toggled: [...sh.toggled], fmt: sh.fmt || { cols: {}, head: {} }, edits: sh.edits ? [...sh.edits] : [], appends: sh.appends || [] };
   }
   return {
     alive: Date.now(), fileName: S.fileName, sheet: S.sheet, view: S.view, fmtView: S.fmtView, sheets,
@@ -3133,6 +3146,9 @@ async function restoreFrom(key, msg) {
   if (!S.wb) return;
   for (const [sn, x] of Object.entries(st.sheets || {})) {
     const sh = S.sheets[sn]; if (!sh) continue;
+    // 붙여 더한 줄은 파일에 없으니 먼저 다시 붙임 (수정 칸 위치가 그 줄을 가리킬 수 있음)
+    sh.appends = Array.isArray(x.appends) ? x.appends : [];
+    for (const a of sh.appends) applyAppend(sh, a);
     if (x.read) Object.assign(sh.read, x.read);
     sh.steps = (x.steps || []).filter((s) => STEP_DEFS[s.type]);
     sh.toggled = new Set(x.toggled || []);
@@ -3211,6 +3227,63 @@ function pastedTable(text) {
   if (!text.includes('\t') && !/[\r\n]./.test(text.replace(/[\r\n]+$/, ''))) return null;
   return text;
 }
+// 더하기 모드: 붙여넣은 줄을 지금 시트 원본 끝에 붙임.
+// 첫 줄이 기존 머리글과 이름이 맞으면 이름으로 맞추고(없는 이름은 오른쪽 새 열), 아니면 열 순서대로
+const APPEND_KEY = 'data-shaper:pasteAppend';
+function pasteAppendOn() { try { return localStorage.getItem(APPEND_KEY) === '1'; } catch (e) { return false; } }
+function setPasteAppend(on) { try { localStorage.setItem(APPEND_KEY, on ? '1' : '0'); } catch (e) { /* 저장 막힘: 이번만 */ } }
+function normName(v) { return str(v).trim().replace(/\s+/g, ' '); }
+function planAppend(sh, rows) {
+  const base = buildBase(sh);
+  const first = rows[0] || [];
+  const nonEmpty = first.filter((v) => !isEmpty(v));
+  const byName = new Map(base.cols.map((n, i) => [n, base.src[i]]));
+  const hits = nonEmpty.filter((v) => byName.has(normName(v))).length;
+  // 머리글 판정: 이름 2개 이상 일치, 또는 칸이 하나뿐인데 일치
+  const isHdr = nonEmpty.length > 0 && (hits >= 2 || (hits === 1 && nonEmpty.length === 1));
+  const width = sh.grid.reduce((a, r) => Math.max(a, r.length), 0);
+  const map = []; const newCols = [];
+  if (isHdr) {
+    first.forEach((v, j) => {
+      const n = normName(v);
+      if (!n) { map[j] = -1; return; }
+      if (byName.has(n)) { map[j] = byName.get(n); byName.delete(n); return; } // 같은 이름 두 번이면 두 번째는 새 열
+      map[j] = width + newCols.length; newCols.push({ c: map[j], name: n });
+    });
+  } else {
+    const w = rows.reduce((a, r) => Math.max(a, r.length), 0);
+    for (let j = 0; j < w; j++) {
+      if (j < base.src.length) map[j] = base.src[j];
+      else { map[j] = width + newCols.length; newCols.push({ c: map[j], name: null }); }
+    }
+  }
+  const data = (isHdr ? rows.slice(1) : rows).filter((r) => filled(r) > 0);
+  const hdrRow = Math.min(base.hs + base.hn - 1, sh.grid.length - 1);
+  const out = data.map((r) => { const row = new Array(width + newCols.length).fill(null); r.forEach((v, j) => { if (map[j] >= 0 && !isEmpty(v)) row[map[j]] = v; }); return row; });
+  return { isHdr, rows: out, newCols, hdrRow, width };
+}
+// 계획을 원본 칸에 반영 (복원 때도 같은 함수로 다시 적용)
+function applyAppend(sh, a) {
+  const w = a.width + a.newCols.length;
+  for (const r of sh.grid) while (r.length < w) r.push(null);
+  for (const nc of a.newCols) if (nc.name && sh.grid[a.hdrRow]) sh.grid[a.hdrRow][nc.c] = nc.name;
+  for (const r of a.rows) sh.grid.push(r.slice());
+}
+function appendPasted(t) {
+  const sh = cur();
+  const rows = parseCsv(t, '\t');
+  while (rows.length && filled(rows[rows.length - 1]) === 0) rows.pop();
+  const a = planAppend(sh, rows);
+  if (!a.rows.length) { toast('더할 데이터 줄이 없음 (머리글만 붙여넣음)', true); return; }
+  const before = sh.grid.length;
+  applyAppend(sh, a);
+  (sh.appends = sh.appends || []).push(a);
+  S.undo.push({ sheet: S.sheet, append: { len: before, width: a.width } });
+  if (S.undo.length > 200) S.undo.shift();
+  refresh(true);
+  const nn = a.newCols.length ? ` · 새 열 ${a.newCols.length}개${a.newCols.some((x) => x.name) ? `(${a.newCols.filter((x) => x.name).map((x) => x.name).join(', ')})` : ''}` : '';
+  toast(`${a.rows.length.toLocaleString()}줄 더함 · ${a.isHdr ? '머리글 이름으로 맞춤' : '머리글 없음, 열 순서대로'}${nn} · Ctrl+Z로 되돌리기`);
+}
 function onPaste(e) {
   if (editing) return;
   const ae = document.activeElement;
@@ -3220,6 +3293,7 @@ function onPaste(e) {
   if (!t) { if (!S.wb) toast('붙여넣은 내용이 표가 아님 · 엑셀에서 두 칸 이상 골라 복사', true); return; }
   e.preventDefault();
   const rows = t.replace(/[\r\n]+$/, '').split(/\r\n|\n|\r/).length;
+  if (S.wb && pasteAppendOn()) { appendPasted(t); return; }
   if (S.wb && !confirm(`붙여넣은 표(약 ${rows.toLocaleString()}줄)로 새로 열까?\n지금 열린 "${S.fileName}" 작업은 닫힘 (저장한 규칙은 남음)`)) return;
   openFile(new File([t], pasteFileName(), { type: 'text/tab-separated-values' }), { pasted: true });
 }
